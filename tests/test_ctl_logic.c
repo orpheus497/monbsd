@@ -1,0 +1,143 @@
+/*
+ * Logic test for src/monbsd-ctl.c against a fake sysctl table: argument
+ * validation (including hostile strings), per-CPU EPP fan-out, driver
+ * selection from dev.cpu.0.freq_driver, AMD-without-CPPC and error mapping,
+ * Cx string handling. No privilege or hardware needed.
+ * Exit codes: 0 ok, 1 failure.
+ */
+#include <sys/types.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+#define main ctl_main
+#include "../src/monbsd-ctl.c"
+#undef main
+
+struct node { const char *name; const char *sval; int writable; int werr; };
+static struct node table[64];
+static int ntable;
+static char wlog[64][64];     /* "name=value" of every write, in order */
+static int nwlog;
+
+static void reset(void) { ntable = 0; nwlog = 0; memset(table, 0, sizeof(table)); }
+static void add_s(const char *n, const char *v) { table[ntable].name = n; table[ntable++].sval = v; }
+static void add_w(const char *n, int werr) { table[ntable].name = n; table[ntable].writable = 1; table[ntable++].werr = werr; }
+
+int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, const void *newp, size_t newlen) {
+    for (int i = 0; i < ntable; i++) {
+        if (strcmp(table[i].name, name) != 0) continue;
+        if (newp != NULL) {
+            if (!table[i].writable) { errno = EPERM; return -1; }
+            if (table[i].werr) { errno = table[i].werr; return -1; }
+            if (nwlog < 64) {
+                if (newlen == sizeof(int)) { int v; memcpy(&v, newp, sizeof(v)); snprintf(wlog[nwlog], 64, "%s=%d", name, v); }
+                else snprintf(wlog[nwlog], 64, "%s=%.*s", name, (int)newlen, (const char *)newp);
+                nwlog++;
+            }
+            return 0;
+        }
+        if (table[i].sval && oldp) {
+            size_t need = strlen(table[i].sval) + 1;
+            if (*oldlenp < need) { errno = ENOMEM; return -1; }
+            memcpy(oldp, table[i].sval, need); *oldlenp = need;
+        }
+        return 0;
+    }
+    errno = ENOENT;
+    return -1;
+}
+
+static int failures;
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); failures++; } } while (0)
+
+int main(void) {
+    long v; char cx[8]; int n;
+
+    /* ---- parse_uint: only plain decimal in range ---- */
+    CHECK(parse_uint("0", 0, 255, &v) == 0 && v == 0, "0");
+    CHECK(parse_uint("255", 0, 255, &v) == 0 && v == 255, "255");
+    CHECK(parse_uint("256", 0, 255, &v) != 0, "256 out of range");
+    const char *bad[] = {"", " 5", "5 ", "-1", "+5", "0x10", "1e2", "5;reboot", "5\n", "99999999999999999999",
+                         "1234567890", "٣", "1 2", "5\x7f"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(parse_uint(bad[i], 0, 255, &v) != 0, bad[i][0] ? "hostile/malformed number rejected" : "empty rejected");
+    CHECK(parse_uint(NULL, 0, 255, &v) != 0, "NULL rejected");
+
+    /* ---- parse_cx ---- */
+    CHECK(parse_cx("C1", cx) == 0 && strcmp(cx, "C1") == 0, "C1");
+    CHECK(parse_cx("C8", cx) == 0 && strcmp(cx, "C8") == 0, "C8");
+    CHECK(parse_cx("Cmax", cx) == 0 && strcmp(cx, "Cmax") == 0, "Cmax");
+    const char *badcx[] = {"C0", "C9", "C10", "c3", "cmax", "CMAX", "C", "", "C3x", "C 3", "3", "C-1", "C3;x", "Cmax "};
+    for (size_t i = 0; i < sizeof(badcx) / sizeof(badcx[0]); i++)
+        CHECK(parse_cx(badcx[i], cx) != 0, "invalid Cx rejected");
+
+    /* ---- EPP: Intel, 4 CPUs -> exactly four writes, nothing past the last unit ---- */
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    for (int i = 0; i < 4; i++) {
+        static char nm[4][40];
+        snprintf(nm[i], sizeof(nm[i]), "dev.hwpstate_intel.%d.epp", i);
+        add_w(nm[i], 0);
+    }
+    CHECK(do_epp(128, &n) == EX_OK && n == 4 && nwlog == 4, "Intel EPP written on all 4 CPUs");
+    CHECK(strcmp(wlog[0], "dev.hwpstate_intel.0.epp=128") == 0 && strcmp(wlog[3], "dev.hwpstate_intel.3.epp=128") == 0, "EPP names and values");
+
+    /* ---- EPP: AMD with CPPC ---- */
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_amd0");
+    add_w("dev.hwpstate_amd.0.epp", 0);
+    CHECK(do_epp(0, &n) == EX_OK && n == 1 && strcmp(wlog[0], "dev.hwpstate_amd.0.epp=0") == 0, "AMD CPPC EPP");
+
+    /* ---- EPP: AMD Cool'n'Quiet (no epp node) -> unavailable, no write ---- */
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_amd0");
+    CHECK(do_epp(64, &n) == EX_UNAVAILABLE && nwlog == 0, "AMD without CPPC: unavailable");
+
+    /* ---- EPP: other drivers are never touched ---- */
+    reset();
+    add_s("dev.cpu.0.freq_driver", "est0");
+    CHECK(do_epp(64, &n) == EX_UNAVAILABLE && nwlog == 0, "est(4): unavailable");
+    /* even if a writable AMD/Intel node exists, the owning driver decides */
+    reset();
+    add_s("dev.cpu.0.freq_driver", "est0");
+    add_w("dev.hwpstate_amd.0.epp", 0);
+    add_w("dev.hwpstate_intel.0.epp", 0);
+    CHECK(do_epp(64, &n) == EX_UNAVAILABLE && nwlog == 0, "driver mismatch: existing nodes untouched");
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_amd0");
+    add_w("dev.hwpstate_intel.0.epp", 0);
+    CHECK(do_epp(64, &n) == EX_UNAVAILABLE && nwlog == 0, "AMD driver never writes Intel nodes");
+    reset();
+    CHECK(do_epp(64, &n) == EX_UNAVAILABLE, "no cpufreq driver: unavailable");
+    /* a driver string that merely starts like ours but is longer is still ours by prefix: unit digits only follow */
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_w("dev.hwpstate_intel.0.epp", ENODEV);
+    CHECK(do_epp(64, &n) == EX_UNAVAILABLE, "ENODEV (no EPP/EPB support) -> unavailable");
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_w("dev.hwpstate_intel.0.epp", EPERM);
+    CHECK(do_epp(64, &n) == EX_NOPERM, "EPERM -> no permission");
+    /* second CPU fails: partial write reported, not hidden */
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_w("dev.hwpstate_intel.0.epp", 0);
+    add_w("dev.hwpstate_intel.1.epp", EIO);
+    CHECK(do_epp(64, &n) == EX_TEMPFAIL && n == 1, "mid-way failure is reported with count");
+
+    /* ---- Cx: string written exactly, never with trailing junk ---- */
+    reset();
+    add_w("hw.acpi.cpu.cx_lowest", 0);
+    CHECK(do_cx("C3") == EX_OK && strcmp(wlog[0], "hw.acpi.cpu.cx_lowest=C3") == 0, "Cx write");
+    reset();
+    CHECK(do_cx("C2") == EX_UNAVAILABLE, "no ACPI cpu node: unavailable");
+
+    /* ---- group check ---- */
+    CHECK(caller_in_group(getgid()), "own primary group accepted");
+    CHECK(!caller_in_group((gid_t)4000000000u) || getuid() == 0, "foreign group rejected (unless root)");
+
+    if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
+    puts("ok");
+    return 0;
+}

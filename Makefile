@@ -3,21 +3,28 @@ CFLAGS+= -Wall -Wextra -O2 -pthread
 PREFIX?= /usr/local
 BINDIR= ${PREFIX}/bin
 MANDIR= ${PREFIX}/man/man8
+LIBEXECDIR= ${PREFIX}/libexec
+CTL_GROUP?= wheel
 
 TARGET= monbsd
 SRC= src/monbsd.c
+CTL= monbsd-ctl
+CTL_SRC= src/monbsd-ctl.c
 
 TEST_SRCS= tests/test_aperf.c tests/test_compile.c tests/test_cpuctl.c tests/test_cpuid.c tests/test_pci.c tests/test_statfs.c tests/test_uptime.c \
-	tests/test_pcie_logic.c tests/test_telemetry_logic.c
+	tests/test_pcie_logic.c tests/test_telemetry_logic.c tests/test_ctl_logic.c tests/test_ctl_client.c
 TESTS= $(TEST_SRCS:.c=)
 
 BENCH_SRCS= benchmarks/bench.c benchmarks/bench_getifaddrs.c benchmarks/bench_opt.c
 BENCH= $(BENCH_SRCS:.c=)
 
-all: ${TARGET}
+all: ${TARGET} ${CTL}
 
 ${TARGET}: ${SRC}
-	${CC} ${CFLAGS} ${SRC} -o ${TARGET} -pthread
+	${CC} ${CFLAGS} -DMONBSD_CTL_PATH=\"${LIBEXECDIR}/${CTL}\" ${SRC} -o ${TARGET} -pthread
+
+${CTL}: ${CTL_SRC}
+	${CC} ${CFLAGS} -DMONBSD_CTL_GROUP=\"${CTL_GROUP}\" ${CTL_SRC} -o ${CTL}
 
 tests: ${TESTS}
 
@@ -40,7 +47,7 @@ check: tests
 	[ $$fail -eq 0 ]
 
 clean:
-	rm -f ${TARGET} ${TESTS} ${BENCH}
+	rm -f ${TARGET} ${CTL} ${TESTS} ${BENCH}
 
 purge: uninstall clean
 	@echo "All monbsd binaries and man pages purged from system paths."
@@ -62,7 +69,7 @@ uninstall-user:
 		echo "\$$HOME is not set or empty; skipping user uninstall."; \
 	fi
 
-.PHONY: all clean install uninstall install-user uninstall-user tests bench check purge
+.PHONY: all clean install uninstall install-user uninstall-user install-ctl uninstall-ctl tests bench check purge
 
 install: ${TARGET}
 	mkdir -p ${BINDIR}
@@ -75,3 +82,13 @@ install: ${TARGET}
 uninstall:
 	rm -f ${BINDIR}/${TARGET}
 	rm -f ${MANDIR}/monbsd.8
+
+# Optional setuid helper that lets the unprivileged monbsd change EPP / Cx.
+# Mode 4750 root:${CTL_GROUP}: only members of that group can execute it.
+install-ctl: ${CTL}
+	mkdir -p ${LIBEXECDIR}
+	install -m 4750 -o root -g ${CTL_GROUP} ${CTL} ${LIBEXECDIR}/${CTL}
+	@echo "${CTL} installed to ${LIBEXECDIR}/${CTL} (setuid root, group ${CTL_GROUP})."
+
+uninstall-ctl:
+	rm -f ${LIBEXECDIR}/${CTL}

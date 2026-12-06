@@ -1,6 +1,6 @@
 # monbsd control plane — investigation and draft design
 
-Status: **DRAFT, nothing implemented.** Not built or run on FreeBSD; every claim
+Status: **Phase 1 implemented (`epp`, `cx`); phases 2-3 remain design only.** Not built or run on FreeBSD; every claim
 below was read from FreeBSD `main` sources (fetched 2026-12-06) and is cited as
 `file:function` with a verbatim quote. Items I could not verify are in §7.
 
@@ -129,23 +129,62 @@ monbsd side:
 - Negative: run as a non-wheel user → exit 126/denied; run with hostile
   environment (`PATH`, `LD_PRELOAD`, `IFS`) → ignored.
 
-## 7. Unverified / open questions
+## 7. Research results (formerly "unverified")
 
-1. Whether the user wants this at all given a setuid binary (option B/E remain valid).
-2. `powerd.c` exit path: I did not verify whether powerd restores a frequency
-   on SIGTERM; the helper must not assume it does.
-3. How rc `service powerd` tracks the pidfile after the helper restarts powerd
-   directly (pidfile is `0600 root`, `powerd.8` `-P`); restarting via `service`
-   is cleaner but passes flags only through `rc.conf` — to be decided.
-4. AMD: whether `maximum_performance` should be offered as a "cap" control and
-   how it interacts with `machdep.hwpstate_amd_cppc_enable=0`.
-5. powerd++ flags beyond the powerd-compatible set (`-m/-M` with units) were not
-   verified against its manual (`man/powerd++.8` returned 404 from the repo path I tried).
-6. Per-CPU vs package EPP on Intel (`machdep.hwpstate_pkg_ctrl`): writing all N
-   is safe per the handler, but redundant cost was not measured.
+Resolved by reading the sources:
+
+1. **powerd restores frequency on exit.** `powerd.c` main loop end:
+   `if (set_freq(initfreq)) warn("error setting CPU frequency %d", initfreq);`
+   then `pidfile_remove(pfh); exit(0);` after `handle_sigs` sets
+   `exit_requested = 1` (SIGINT/SIGTERM). A stop/start therefore returns the
+   CPU to the frequency it had when powerd started — safe for phase 2.
+2. **rc integration (phase 2 mechanism).** Base `rc.d/powerd` is
+   `command="/usr/sbin/${name}"` with flags from `powerd_flags`.
+   `rc.subr`: `if [ -n "$flags" ]; then # allow override from environment` /
+   `rc_flags=$flags`, and `service(8)`: `-E n=val  Set variable n to val before
+   executing the rc.d script`. So a one-shot mode change is
+   `service -E flags="-a max -b min" powerd onerestart`, without touching
+   `rc.conf`. powerd++ (`powerd++.rc` in its repo): `command="%%PREFIX%%/sbin/powerd++"`,
+   `pidfile="/var/run/powerd.pid"` (**the same pidfile as powerd**, hence its
+   ECONFLICT guard), flags from `powerdxx_flags`.
+3. **The `ki_comm` consequence.** Started from rc, the powerd++ process is
+   exec'd as `powerd++`; only a manual `powerdxx` invocation shows that name
+   (`SYMLINK:powerd++:%%PREFIX%%/sbin/powerdxx`). monbsd 0.2.0 matches both.
+4. **AMD EPP exists only with CPPC.** `hwpstate_amd.c` `hwpstate_probe`:
+   `if (hwpstate_amd_cppc_enable && (amd_extended_feature_extensions & AMDFEID_CPPC)) { sc->flags |= HWPFL_USE_CPPC;` else
+   `device_set_desc(dev, "Cool`n'Quiet 2.0")`; the `epp` / `*_performance`
+   nodes are added only `if ((sc->flags & HWPFL_USE_CPPC) != 0)`.
+   `machdep.hwpstate_amd_cppc_enable` is `CTLFLAG_RDTUN`, default true. In
+   Cool'n'Quiet mode `freq_levels` exist and powerd works normally, so the
+   "hardware-managed" wording applies to **hwpstate_intel and AMD CPPC only**.
+   The helper returns 69 when the node is absent.
+5. **Intel package control.** `hwpstate_intel.c` `intel_hwpstate_identify`:
+   `On hybrid-core systems, package-level control cannot be used.` (sets
+   `hwpstate_pkg_ctrl_enable = false` if any `pc_small_core`). The EPP handler
+   writes `MSR_IA32_HWP_REQUEST_PKG` when package control is enabled, else
+   `MSR_IA32_HWP_REQUEST`, via `WRMSR_ON_CPU` — per device. Writing every unit
+   is correct in both modes (redundant but harmless under package control).
+   Device unit equals the CPU unit (`BUS_ADD_CHILD(parent, 10, "hwpstate_intel", device_get_unit(parent))`).
+6. **powerd++ flags.** Its manual: modes `maximum|max`, `minimum|min`,
+   `adaptive|adp`, `hiadaptive|hadp` (same as powerd); `-a`, `-b`, `-n`, `-m`,
+   `-M`, `-p`, `-P` compatible; units accepted (`freq` default MHz). It
+   throttles on temperature: "causing throttling to start 10 deg. Celsius below
+   the critical temperature", with `dev.cpu.%d.coretemp.tjmax` "the only
+   supported critical temperature source". Polling default 0.5 s (powerd 250 ms).
+   Its docs state "`dev.cpu.0.freq` is the controlling handle for all cores".
+7. **String sysctl writes.** `kern_sysctl.c` `sysctl_handle_string`:
+   `if (req->newlen - req->newidx >= arg2 …) error = EINVAL;` — the new value
+   must be *shorter* than the kernel buffer (8 bytes for `cx_lowest`); the
+   kernel NUL-terminates itself. The helper writes the validated ≤4-char text.
+
+Still open (cannot be settled from sources alone; need a FreeBSD host):
+
+- Behaviour of `monbsd-ctl` on real hardware (not built or run here).
+- Whether to also offer AMD `maximum_performance` as a cap control (phase 2+).
+- Measured cost of the per-CPU EPP fan-out on large core counts.
 
 ## 8. Phasing
 
-1. `monbsd-ctl` with `epp` and `cx` only (lowest risk, most value under HWP) + tests.
+1. **DONE** — `monbsd-ctl` with `epp` and `cx` only + tests (`test_ctl_logic`, `test_ctl_client`); keys `e` / `x` in monbsd.
 2. `powerd` mode switching.
 3. `freq` (non-HWP, no powerd) last — least useful on modern hardware.

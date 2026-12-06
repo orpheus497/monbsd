@@ -51,6 +51,12 @@ Compatibility release for current FreeBSD (kernel/driver sources of
 - `tests/test_pcie_logic.c` and `tests/test_telemetry_logic.c`: hardware-free
   tests against a faked kernel interface.
 
+### Added (control)
+- Optional setuid helper `monbsd-ctl` (`make install-ctl`, mode 4750 root:wheel) and
+  monbsd keys `e` (EPP presets 0/64/128/255 on all CPUs) and `x` (Cx limit). Closed verb set,
+  strict argument parsing, cleared environment, syslog audit. Design and source citations:
+  `docs/CONTROL-DESIGN.md`. Tests: `test_ctl_logic`, `test_ctl_client`.
+
 ### Changed
 - `/dev/cpuctl0` is the only privileged resource left, and only affects the
   APERF/MPERF live-frequency path.

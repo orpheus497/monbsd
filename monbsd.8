@@ -208,6 +208,41 @@ On machines without an ACPI battery the battery section reports
 .Dq No battery
 and the charge bar is hidden.
 .El
+.Sh CONTROL HELPER
+.Nm
+never writes sysctls itself.
+The optional helper
+.Pa /usr/local/libexec/monbsd-ctl
+(installed setuid root, mode 4750, group
+.Dq wheel ,
+by
+.Dq make install-ctl )
+performs the two supported changes:
+.Pp
+.Bl -tag -width "monbsd-ctl cx" -compact -offset indent
+.It Nm monbsd-ctl Cm epp Ar 0-255
+Write
+.Va dev.hwpstate_intel.N.epp
+or
+.Va dev.hwpstate_amd.N.epp
+for every CPU N; the driver is taken from
+.Va dev.cpu.0.freq_driver .
+AMD publishes the node only when CPPC is in use.
+.It Nm monbsd-ctl Cm cx Ar C1-C8|Cmax
+Write
+.Va hw.acpi.cpu.cx_lowest .
+.El
+.Pp
+Nothing else is accepted.
+Arguments are parsed strictly, the environment is cleared, and every request
+is logged with
+.Xr syslog 3
+.Pq facility Dv LOG_AUTH
+together with the caller's real uid.
+Exit status follows
+.Xr sysexits 3 :
+64 invalid argument, 69 not available on this system, 75 kernel refused,
+77 not permitted.
 .Sh INTERACTIVE COMMANDS
 The following keys can be used while
 .Nm
@@ -215,7 +250,19 @@ is running:
 .Bl -tag -width "q, Q, Ctrl+C" -compact
 .It Ic q, Q, Ctrl+C
 Exit the program.
+.It Ic e
+Step the energy/performance preference (EPP) through 0, 64, 128 and 255 on
+all CPUs.
+Requires the control helper (see
+.Sx CONTROL HELPER )
+and Intel Speed Shift or AMD CPPC.
+.It Ic x
+Step the deepest allowed ACPI C-state (C1 up to the deepest supported).
+Requires the control helper.
 .El
+.Pp
+The result of the last command is shown on the status line.
+Changes last until reboot.
 .Sh EXIT STATUS
 .Bl -tag -width "128+signo" -compact
 .It 0

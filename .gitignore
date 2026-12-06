@@ -1,5 +1,6 @@
 # Build artifacts
 /monbsd
+/monbsd-ctl
 /tests/test_*
 !/tests/test_*.c
 /benchmarks/bench*

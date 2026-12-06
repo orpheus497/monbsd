@@ -185,6 +185,7 @@ struct mon_data {
     char thermal_state[32];
     char cpufreq_driver[32];  /* dev.cpu.0.freq_driver, e.g. "hwpstate_intel0" */
     int epp;                  /* energy/performance preference 0..255, -1 = n/a */
+    int cx_count;             /* C-states in dev.cpu.0.cx_supported (0 = unknown) */
     int acline;               /* hw.acpi.acline: 1 online, 0 offline, -1 unknown */
     double live_freq_mhz; 
     int freq_trend; 
@@ -846,6 +847,128 @@ static int power_daemon_kind(const char *comm) {
     return 0;
 }
 
+/*
+ * cpufreq(4) control-plane state: which driver owns dev.cpu.0.freq and, for
+ * drivers that publish one, the energy/performance preference. EPP exists
+ * for hwpstate_intel (Intel HWP) and for hwpstate_amd only when CPPC is in
+ * use; under AMD's Cool'n'Quiet P-state mode the node is absent and d->epp
+ * stays -1. Also counts the supported C-states.
+ */
+static void read_cpufreq_policy(struct mon_data *d) {
+    size_t size = sizeof(d->cpufreq_driver);
+    if (sysctlbyname("dev.cpu.0.freq_driver", d->cpufreq_driver, &size, NULL, 0) != 0)
+        strlcpy(d->cpufreq_driver, "N/A", sizeof(d->cpufreq_driver));
+    sanitize_str(d->cpufreq_driver);
+    d->epp = -1;
+    const char *epp_node = NULL;
+    if (strncmp(d->cpufreq_driver, "hwpstate_intel", 14) == 0) epp_node = "dev.hwpstate_intel.0.epp";
+    else if (strncmp(d->cpufreq_driver, "hwpstate_amd", 12) == 0) epp_node = "dev.hwpstate_amd.0.epp";
+    if (epp_node != NULL) {
+        int e; size_t esz = sizeof(e);
+        if (sysctlbyname(epp_node, &e, &esz, NULL, 0) == 0 && esz == sizeof(e) && e >= 0 && e <= 255)
+            d->epp = e;
+    }
+    char cx[64]; size_t csz = sizeof(cx);
+    d->cx_count = 0;
+    memset(cx, 0, sizeof(cx));
+    if (sysctlbyname("dev.cpu.0.cx_supported", cx, &csz, NULL, 0) == 0) {
+        cx[sizeof(cx) - 1] = '\0';
+        /* "C1/1/1 C2/2/127 ..." - one entry per state */
+        for (const char *q = cx; *q; q++)
+            if (*q == 'C' && (q == cx || q[-1] == ' ')) d->cx_count++;
+    }
+}
+
+/* ============================ Control (monbsd-ctl) ============================ */
+/*
+ * monbsd never writes sysctls itself (it has dropped privilege for good).
+ * Policy changes are delegated to the setuid helper monbsd-ctl, which
+ * validates everything and logs to syslog; see docs/CONTROL-DESIGN.md.
+ */
+#ifndef MONBSD_CTL_PATH
+#define MONBSD_CTL_PATH "/usr/local/libexec/monbsd-ctl"
+#endif
+static char g_ctl_msg[96];
+static unsigned int g_ctl_msg_until = 0;   /* tick_count at which the message expires */
+
+static void ctl_say(const char *msg) {
+    strlcpy(g_ctl_msg, msg, sizeof(g_ctl_msg));
+    sanitize_str(g_ctl_msg);
+    g_ctl_msg_until = tick_count + 40;     /* ~4 s */
+}
+
+/*
+ * Runs `monbsd-ctl verb arg` and returns its exit status, or -1 if it could
+ * not be run or timed out. Unlike popen_safe() the child must keep its
+ * setuid-root effective uid, so credentials are NOT dropped here; the
+ * environment was already cleared in main(). stdin/stdout/stderr go to
+ * /dev/null so the raw-mode terminal is never written to. A hung helper is
+ * killed after ~3 s (allowed: its real uid is ours).
+ */
+static int run_ctl(const char *verb, const char *arg) {
+    pid_t pid = fork();
+    if (pid == -1) return -1;
+    if (pid == 0) {
+        int nul = open("/dev/null", O_RDWR);
+        if (nul != -1) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); if (nul > 2) close(nul); }
+        char *argv[] = {"monbsd-ctl", (char *)verb, (char *)arg, NULL};
+        execv(MONBSD_CTL_PATH, argv);
+        _exit(127);
+    }
+    int status = 0;
+    for (int i = 0; i < 30; i++) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (w == -1 && errno != EINTR) return -1;
+        usleep(100000);
+    }
+    kill(pid, SIGKILL);
+    (void)waitpid(pid, &status, 0);
+    return -1;
+}
+
+static void ctl_report(const char *what, int rc) {
+    char m[96];
+    const char *why;
+    switch (rc) {
+    case 0:   snprintf(m, sizeof(m), "%s: applied", what); ctl_say(m); return;
+    case 64:  why = "rejected as invalid"; break;
+    case 69:  why = "not available on this system"; break;
+    case 75:  why = "kernel refused (see syslog)"; break;
+    case 77:  why = "not permitted (need group wheel)"; break;
+    case 127: why = "monbsd-ctl not installed (make install-ctl)"; break;
+    default:  why = "helper failed or timed out"; break;
+    }
+    snprintf(m, sizeof(m), "%s: %s", what, why);
+    ctl_say(m);
+}
+
+/* 'e': step EPP through the presets 0 (performance) .. 255 (efficiency). */
+static void ctl_cycle_epp(struct mon_data *d) {
+    static const int presets[] = {0, 64, 128, 255};
+    if (d->epp < 0) { ctl_say("EPP: not available (needs HWP or AMD CPPC)"); return; }
+    int next = presets[0];
+    for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++)
+        if (presets[i] > d->epp) { next = presets[i]; break; }
+    char arg[16], what[40];
+    snprintf(arg, sizeof(arg), "%d", next);
+    snprintf(what, sizeof(what), "EPP %d", next);
+    ctl_report(what, run_ctl("epp", arg));
+    read_cpufreq_policy(d);
+}
+
+/* 'x': step the deepest allowed C-state C1 -> ... -> Cn -> C1. */
+static void ctl_cycle_cx(struct mon_data *d) {
+    if (d->cx_count < 1) { ctl_say("Cx: no C-state information"); return; }
+    int cur = (d->cx_lowest[0] == 'C' && d->cx_lowest[1] >= '1' && d->cx_lowest[1] <= '9')
+        ? d->cx_lowest[1] - '0' : d->cx_count;     /* "Cmax"/unknown counts as deepest */
+    int next = cur + 1 > d->cx_count ? 1 : cur + 1;
+    char arg[16], what[40];
+    snprintf(arg, sizeof(arg), "C%d", next);
+    snprintf(what, sizeof(what), "Cx limit %s", arg);
+    ctl_report(what, run_ctl("cx", arg));
+}
+
 /* ============================ GPU helpers ============================ */
 /*
  * drm-kmod (i915kms/amdgpu) runs on linuxkpi, which publishes Linux sysfs
@@ -1145,21 +1268,7 @@ void gather_data(struct mon_data *d) {
     /* cpufreq(4) control plane: which driver owns dev.cpu.0.freq and, for the
      * hardware-managed drivers, the energy/performance preference hint.
      * Changes only on driver (un)load, so poll rarely. */
-    if (tick_count % 50 == 0) {
-        size = sizeof(d->cpufreq_driver);
-        if (sysctlbyname("dev.cpu.0.freq_driver", d->cpufreq_driver, &size, NULL, 0) != 0)
-            strlcpy(d->cpufreq_driver, "N/A", sizeof(d->cpufreq_driver));
-        sanitize_str(d->cpufreq_driver);
-        d->epp = -1;
-        const char *epp_node = NULL;
-        if (strncmp(d->cpufreq_driver, "hwpstate_intel", 14) == 0) epp_node = "dev.hwpstate_intel.0.epp";
-        else if (strncmp(d->cpufreq_driver, "hwpstate_amd", 12) == 0) epp_node = "dev.hwpstate_amd.0.epp";
-        if (epp_node != NULL) {
-            int e; size_t esz = sizeof(e);
-            if (sysctlbyname(epp_node, &e, &esz, NULL, 0) == 0 && esz == sizeof(e) && e >= 0 && e <= 255)
-                d->epp = e;
-        }
-    }
+    if (tick_count % 50 == 0) read_cpufreq_policy(d);   /* changes only on driver (un)load */
 
     size = sizeof(itmp);
     if (sysctlbyname("hw.acpi.battery.state", &itmp, &size, NULL, 0) == 0) {
@@ -1905,11 +2014,17 @@ int main() {
         move_cursor(term_height, 1);
         printf("%*s", term_width, "");
         move_cursor(term_height, 1);
-        printf(" 'q' to quit | %s | Tick: %u", VERSION, ++tick_count);
+        printf(" 'q' quit | 'e' EPP | 'x' Cx | %s | Tick: %u", VERSION, ++tick_count);
+        if (g_ctl_msg_until > tick_count && g_ctl_msg[0]) printf(" | %s", g_ctl_msg);
         printf("\033[?25h");    // Show cursor
         printf("\033[?2026l");  // End synchronized update
         fflush(stdout);
-        char c; if (read(STDIN_FILENO, &c, 1) > 0) if (c == 'q' || c == 'Q' || c == 3) { clear_screen(); exit(0); }
+        char c;
+        if (read(STDIN_FILENO, &c, 1) > 0) {
+            if (c == 'q' || c == 'Q' || c == 3) { clear_screen(); exit(0); }
+            else if (c == 'e' || c == 'E') ctl_cycle_epp(&d);
+            else if (c == 'x' || c == 'X') ctl_cycle_cx(&d);
+        }
         usleep(100000);
     }
     return 0;

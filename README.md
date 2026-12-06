@@ -45,6 +45,12 @@ For a per-user install without setuid (reduced telemetry):
 make install-user
 ```
 
+Optional control helper (lets `e` / `x` change EPP and the Cx limit; members of group `wheel` only, override with `make CTL_GROUP=operator`):
+
+```bash
+sudo make install-ctl
+```
+
 This installs to `~/.local/bin/monbsd`. Remove it with `make uninstall-user`.
 
 ## Usage
@@ -55,7 +61,7 @@ Simply run:
 monbsd
 ```
 
-Press `q` to exit.
+Press `q` to exit. With the control helper installed: `e` cycles EPP, `x` cycles the Cx limit.
 
 ## Configuration
 
@@ -64,11 +70,11 @@ Press `q` to exit.
 ## Notes
 
 - **"Ports" count:** packages whose `pkg` repository name is exactly `local` are counted as ports-tree installs. Packages built by poudriere/synth carry the builder's repository name and are not counted. `pkg` data refreshes about every 60 seconds; a failed query keeps the last known value, showing `N/A` until a query succeeds.
-- **Power daemons:** `powerd`, `powerd++` and `powerdxx` are detected by an exact-name process scan via the `kern.proc` sysctl. (The `sysutils/powerdxx` port installs the binary as `powerd++` and symlinks `powerdxx` to it; the process keeps whichever name it was started with.) Non-root runs need the default `security.bsd.see_other_uids=1` setting to see root-owned daemons. Under `hwpstate_intel` / `hwpstate_amd` the hardware picks the frequency and no `freq_levels` exist; monbsd shows the driver and EPP instead.
+- **Power daemons:** `powerd`, `powerd++` and `powerdxx` are detected by an exact-name process scan via the `kern.proc` sysctl. (The `sysutils/powerdxx` port installs the binary as `powerd++` and symlinks `powerdxx` to it; started from its rc script the process appears as `powerd++`; only a manual `powerdxx` invocation shows that name.) Non-root runs need the default `security.bsd.see_other_uids=1` setting to see root-owned daemons. Under `hwpstate_intel` (Intel Speed Shift) and AMD CPPC the hardware picks the frequency and no `freq_levels` exist; monbsd shows the driver and EPP instead. (AMD in Cool'n'Quiet P-state mode has levels and works with powerd as usual.)
 - **Thermals:** "State" compares the hottest ACPI thermal zone with its own trip points; "TCC tripped" is the sticky `dev.cpu.0.coretemp.throttle_log` flag.
 - **PCI / PCIe:** counts come from `PCIOCGETCONF` on `/dev/pci` (all PCI domains); "PCIe Links" shows functions with a PCI Express capability and how many have ASPM enabled. If `/dev/pci` cannot be queried, `pciconf -l` is used and the PCIe row is omitted.
 - **GPU telemetry:** The program enumerates GPUs from `pciconf -lv`. NVIDIA devices get temperature, utilization, and VRAM data through `nvidia-smi` when available. Intel GPUs report requested/actual/maximum frequency and the throttle flag from drm-kmod's linuxkpi sysfs sysctls (`sys.class.drm.cardN.*`), matched to the PCI device through `dev.drmn.N.%parent`; with no KMS driver loaded the row says so. AMD GPUs currently show model and driver state only.
-- **Monitor only:** monbsd observes the power/thermal control plane; it never writes sysctls. Tune with `powerd(8)` / `powerd++` flags, `sysctl dev.hwpstate_intel.N.epp`, etc.
+- **Control (optional):** monbsd itself never writes sysctls. With the optional setuid helper installed (`sudo make install-ctl`, mode 4750 root:wheel), `e` steps the energy/performance preference through 0/64/128/255 on all CPUs (Intel HWP or AMD CPPC) and `x` steps the deepest allowed C-state. The helper accepts only those two verbs, validates every argument and logs each request to syslog. Changes are runtime-only; persist them in `sysctl.conf`/`loader.conf`. See `docs/CONTROL-DESIGN.md`.
 
 ## Development
 
