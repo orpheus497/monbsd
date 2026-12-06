@@ -4,6 +4,15 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
+### Added (control, phase 3)
+- `monbsd-ctl freq <MHz>` and monbsd key `f`: pins all CPUs to a frequency listed in
+  `dev.cpu.0.freq_levels` (the key steps down through the levels, wrapping to the highest).
+  The value must equal a listed level exactly, because the kernel otherwise rounds to the
+  nearest. Refused while any process is named powerd/powerd++/powerdxx (it uses the same
+  `CPUFREQ_PRIO_USER` priority and would undo the pin) and fails closed if the process
+  table cannot be read; unavailable on hwpstate_intel / AMD CPPC, which publish no levels.
+  The value is read back and a mismatch is reported. Tests: `test_ctl_powerd`.
+
 ### Added (control, phase 2)
 - `monbsd-ctl powerd <max|min|adaptive|hiadaptive>` and monbsd key `p`: restarts the
   running powerd(8)/powerd++ with that AC and battery mode. The daemon's own

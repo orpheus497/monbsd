@@ -940,7 +940,7 @@ static void ctl_report(const char *what, int rc) {
     case 75:  why = "kernel refused (see syslog)"; break;
     case 77:  why = "not permitted (need group wheel)"; break;
     case 71:  why = "FAILED: no power daemon running, start it manually"; break;
-    case 78:  why = "daemon not restartable (several, or on a terminal)"; break;
+    case 78:  why = "refused (power daemon running/several/on a terminal)"; break;
     case 127: why = "monbsd-ctl not installed (make install-ctl)"; break;
     default:  why = "helper failed or timed out"; break;
     }
@@ -1028,6 +1028,41 @@ static void ctl_cycle_powerd(struct mon_data *d) {
     char what[48];
     snprintf(what, sizeof(what), "powerd mode %s", next);
     ctl_report(what, run_ctl_t("powerd", next, 120));
+}
+
+/*
+ * 'f': pin all CPUs to the next lower listed frequency (wrapping to the
+ * highest). Only meaningful for drivers that publish dev.cpu.0.freq_levels
+ * (hwpstate_intel and AMD CPPC publish "0"/nothing) and only without a
+ * running power daemon, which would undo the pin: both checks are repeated
+ * authoritatively inside monbsd-ctl. The kernel lists levels highest first.
+ */
+static int parse_freq_levels(const char *s, int *out, int max) {
+    int n = 0;
+    while (*s != '\0' && n < max) {
+        char *end;
+        long f = strtol(s, &end, 10);
+        if (end == s || *end != '/' || f <= 0 || f > 100000) break;
+        out[n++] = (int)f;
+        s = strchr(end, ' ');
+        if (s == NULL) break;
+        while (*s == ' ') s++;
+    }
+    return n;
+}
+
+static void ctl_cycle_freq(struct mon_data *d) {
+    int lv[64], n = parse_freq_levels(d->freq_levels, lv, 64);
+    if (n < 1) { ctl_say("Freq: no settable levels (hardware-managed)"); return; }
+    if (d->powerd_running || d->powerdxx_running) { ctl_say("Freq: stop powerd/powerd++ first"); return; }
+    int cur = (int)(d->cpu_freq_ghz * 1000.0 + 0.5), best = 0;
+    for (int i = 1; i < n; i++)
+        if (abs(lv[i] - cur) < abs(lv[best] - cur)) best = i;
+    int next = lv[(best + 1) % n];
+    char arg[16], what[40];
+    snprintf(arg, sizeof(arg), "%d", next);
+    snprintf(what, sizeof(what), "Freq %d MHz", next);
+    ctl_report(what, run_ctl("freq", arg));
 }
 
 /* ============================ GPU helpers ============================ */
@@ -2080,7 +2115,7 @@ int main() {
         move_cursor(term_height, 1);
         printf("%*s", term_width, "");
         move_cursor(term_height, 1);
-        printf(" 'q' quit | 'e' EPP | 'x' Cx | 'p' powerd | %s | Tick: %u", VERSION, ++tick_count);
+        printf(" 'q' quit | 'e' EPP | 'x' Cx | 'f' freq | 'p' powerd | %s | Tick: %u", VERSION, ++tick_count);
         if (g_ctl_msg_until > tick_count && g_ctl_msg[0]) printf(" | %s", g_ctl_msg);
         printf("\033[?25h");    // Show cursor
         printf("\033[?2026l");  // End synchronized update
@@ -2091,6 +2126,7 @@ int main() {
             else if (c == 'e' || c == 'E') ctl_cycle_epp(&d);
             else if (c == 'x' || c == 'X') ctl_cycle_cx(&d);
             else if (c == 'p' || c == 'P') ctl_cycle_powerd(&d);
+            else if (c == 'f' || c == 'F') ctl_cycle_freq(&d);
         }
         usleep(100000);
     }

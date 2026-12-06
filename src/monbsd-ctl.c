@@ -9,6 +9,7 @@
  *   monbsd-ctl version
  *   monbsd-ctl epp <0..255>        energy/performance preference, all CPUs
  *   monbsd-ctl cx  <C1..C8|Cmax>   deepest allowed ACPI C-state
+ *   monbsd-ctl freq <MHz>          pin all CPUs to a listed frequency level
  *   monbsd-ctl powerd <max|min|adaptive|hiadaptive>
  *                                  restart the running powerd(8)/powerd++
  *                                  with that AC and battery mode
@@ -31,7 +32,7 @@
  * later CPU rejected a write; a daemon did not stop or start in time); 77
  * not permitted; 71 powerd restart and rollback both failed (no daemon is
  * running); 78 the daemon cannot be restarted safely (several found,
- * or attached to a terminal).
+ * or attached to a terminal; for freq: a power daemon is running).
  */
 #include <sys/types.h>
 #include <sys/param.h>
@@ -219,25 +220,34 @@ static int pd_mode_ok(const char *m) {
            strcmp(m, "adaptive") == 0 || strcmp(m, "hiadaptive") == 0;
 }
 
-/* Finds the single genuine power daemon. Fills f only for PD_OK. */
-static int pd_find(struct pd_found *f) {
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+/* Fetches the process table; caller frees *kpp. Returns the byte length or -1. */
+static ssize_t pd_procs(struct kinfo_proc **kpp) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
     struct kinfo_proc *kp = NULL;
     size_t len = 0;
-    int found = 0, tty = 0, rc = PD_ERR;
-    pid_t pid = 0;
 
     for (int tries = 0; tries < 4; tries++) {
         free(kp);
         kp = NULL;
-        if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0) return PD_ERR;
+        if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0) return -1;
         len += len / 4 + sizeof(*kp) * 8;           /* processes may appear meanwhile */
-        if ((kp = malloc(len)) == NULL) return PD_ERR;
-        if (sysctl(mib, 3, kp, &len, NULL, 0) == 0) break;
-        if (errno != ENOMEM) { free(kp); return PD_ERR; }
-        if (tries == 3) { free(kp); return PD_ERR; }
+        if ((kp = malloc(len)) == NULL) return -1;
+        if (sysctl(mib, 3, kp, &len, NULL, 0) == 0) { *kpp = kp; return (ssize_t)len; }
+        if (errno != ENOMEM) break;
     }
-    for (size_t i = 0; i < len / sizeof(*kp); i++) {
+    free(kp);
+    return -1;
+}
+
+/* Finds the single genuine power daemon. Fills f only for PD_OK. */
+static int pd_find(struct pd_found *f) {
+    struct kinfo_proc *kp = NULL;
+    ssize_t len = pd_procs(&kp);
+    int found = 0, tty = 0, rc = PD_ERR;
+    pid_t pid = 0;
+
+    if (len < 0) return PD_ERR;
+    for (size_t i = 0; i < (size_t)len / sizeof(*kp); i++) {
         if (!pd_comm_ok(kp[i].ki_comm)) continue;
         if (kp[i].ki_uid != 0 || kp[i].ki_ruid != 0) continue;     /* impostor or not ours */
         if (kp[i].ki_tdev != (uint64_t)NODEV) { tty++; continue; } /* foreground run */
@@ -384,6 +394,66 @@ static int do_powerd(const char *mode) {
     return rc;
 }
 
+/*
+ * Frequency pinning (non-HWP drivers only).
+ *
+ * dev.cpu.0.freq (kern_cpu.c cpufreq_curr_sysctl) takes a MHz value, picks the
+ * *nearest* level on every cpufreq device and calls CPUFREQ_SET with
+ * CPUFREQ_PRIO_USER, the same priority powerd uses, so a running powerd would
+ * undo it within one poll. Therefore: refuse while any process is named
+ * powerd/powerd++/powerdxx (fail closed if the table cannot be read), and
+ * accept only a value that is exactly one of dev.cpu.0.freq_levels, so the
+ * kernel's "nearest" matching can never pick a level the caller did not name.
+ * Drivers that offer no settings (hwpstate_intel, AMD CPPC: CPUFREQ_FLAG_INFO_ONLY)
+ * publish freq_levels "0", which is rejected as unavailable.
+ */
+static int any_power_daemon(void) {
+    struct kinfo_proc *kp = NULL;
+    ssize_t len = pd_procs(&kp);
+    int n = 0;
+    if (len < 0) return -1;
+    for (size_t i = 0; i < (size_t)len / sizeof(*kp); i++)
+        if (pd_comm_ok(kp[i].ki_comm)) n++;
+    free(kp);
+    return n;
+}
+
+/* Is `mhz` exactly the frequency of one "freq/power" entry of `levels`? */
+static int level_listed(const char *levels, long mhz) {
+    const char *p = levels;
+    while (*p != '\0') {
+        long f = 0; int nd = 0;
+        while (*p == ' ') p++;
+        for (; *p >= '0' && *p <= '9' && nd < 9; p++, nd++) f = f * 10 + (*p - '0');
+        if (nd == 0 || *p != '/') return 0;              /* malformed: trust nothing */
+        p++;
+        if (*p == '-') p++;                              /* power may be -1 (unknown) */
+        for (nd = 0; *p >= '0' && *p <= '9'; p++) nd++;
+        if (nd == 0 || (*p != ' ' && *p != '\0')) return 0;
+        if (f == mhz && f > 0) return 1;
+    }
+    return 0;
+}
+
+static int do_freq(long mhz) {
+    char levels[1024];
+    size_t sz = sizeof(levels);
+    int v = (int)mhz, now = 0, r;
+    size_t nsz = sizeof(now);
+
+    r = any_power_daemon();
+    if (r < 0) return EX_TEMPFAIL;
+    if (r > 0) return EX_CONFIG;                          /* it would undo the pin */
+    memset(levels, 0, sizeof(levels));
+    if (sysctlbyname("dev.cpu.0.freq_levels", levels, &sz, NULL, 0) != 0) return EX_UNAVAILABLE;
+    levels[sizeof(levels) - 1] = '\0';
+    if (strcmp(levels, "0") == 0 || levels[0] == '\0') return EX_UNAVAILABLE;
+    if (!level_listed(levels, mhz)) return EX_USAGE;
+    if (sysctlbyname("dev.cpu.0.freq", NULL, NULL, &v, sizeof(v)) != 0) return errno_to_exit(errno);
+    if (sysctlbyname("dev.cpu.0.freq", &now, &nsz, NULL, 0) != 0 || now != v) return EX_TEMPFAIL;
+    return EX_OK;
+}
+
 /* ------------------------------ plumbing ------------------------------ */
 
 /* Descriptors 0-2 must exist, or a later open()/syslog socket could land on
@@ -399,7 +469,7 @@ static void secure_stdio(void) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "usage: monbsd-ctl version | epp <0-255> | cx <C1-C8|Cmax> |\n       powerd <max|min|adaptive|hiadaptive>\n");
+    fprintf(stderr, "usage: monbsd-ctl version | epp <0-255> | cx <C1-C8|Cmax> |\n       freq <MHz> | powerd <max|min|adaptive|hiadaptive>\n");
     return EX_USAGE;
 }
 
@@ -445,6 +515,15 @@ int main(int argc, char **argv) {
         }
         rc = do_cx(cx);
         syslog(LOG_NOTICE, "uid=%u cx=%s result=%d", (unsigned)getuid(), cx, rc);
+        return rc;
+    }
+    if (strcmp(argv[1], "freq") == 0 && argc == 3) {
+        if (parse_uint(argv[2], 1, 100000, &v) != 0) {
+            syslog(LOG_NOTICE, "uid=%u freq rejected: invalid argument", (unsigned)getuid());
+            return usage();
+        }
+        rc = do_freq(v);
+        syslog(LOG_NOTICE, "uid=%u freq=%ld result=%d", (unsigned)getuid(), v, rc);
         return rc;
     }
     if (strcmp(argv[1], "powerd") == 0 && argc == 3) {

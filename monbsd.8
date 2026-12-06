@@ -231,6 +231,15 @@ AMD publishes the node only when CPPC is in use.
 .It Nm monbsd-ctl Cm cx Ar C1-C8|Cmax
 Write
 .Va hw.acpi.cpu.cx_lowest .
+.It Nm monbsd-ctl Cm freq Ar MHz
+Write
+.Va dev.cpu.0.freq ,
+which the kernel applies to every CPU.
+The value must be exactly one entry of
+.Va dev.cpu.0.freq_levels ;
+it is refused while a power daemon is running (which would undo it) and is
+unavailable on drivers without levels (Intel Speed Shift, AMD CPPC).
+The kernel is asked for the value back and a mismatch is reported.
 .It Nm monbsd-ctl Cm powerd Ar max|min|adaptive|hiadaptive
 Restart the running
 .Xr powerd 8
@@ -262,8 +271,8 @@ Exit status follows
 64 invalid argument, 69 not available on this system (for powerd: none
 running), 75 kernel refused or daemon did not stop/start in time,
 71 powerd only: the new daemon and the rollback both failed to start, so none
-is running; 77 not permitted, 78 daemon cannot be restarted safely (several running, or
-attached to a terminal).
+is running; 77 not permitted, 78 refused by policy (powerd: several running or attached
+to a terminal; freq: a power daemon is running).
 .Sh INTERACTIVE COMMANDS
 The following keys can be used while
 .Nm
@@ -280,6 +289,10 @@ and Intel Speed Shift or AMD CPPC.
 .It Ic x
 Step the deepest allowed ACPI C-state (C1 up to the deepest supported).
 Requires the control helper.
+.It Ic f
+Pin all CPUs to the next lower frequency level, wrapping to the highest.
+Requires the control helper, a driver that lists frequency levels, and no
+running power daemon.
 .It Ic p
 Step the power daemon's mode through adaptive, hiadaptive, maximum and
 minimum (AC and battery).

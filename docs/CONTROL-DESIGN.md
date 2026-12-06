@@ -83,7 +83,7 @@ monbsd (unprivileged, UI)  --fork/execv-->  /usr/local/libexec/monbsd-ctl (setui
   |---|---|---|
   | `epp` | `0..255` (UI offers presets 0, 64, 128, 255) | write `dev.hwpstate_{intel,amd}.N.epp` for N in `[0, hw.ncpu)`; driver chosen by reading `dev.cpu.0.freq_driver` (no caller-supplied names) |
   | `cx` | `C1`..`C8`/`Cmax` (regex `^C([1-8]|max)$`) | write `hw.acpi.cpu.cx_lowest` |
-  | `freq` | MHz, must equal an entry of `dev.cpu.0.freq_levels` | refused (exit 75) if a `powerd`/`powerd++`/`powerdxx` process exists or driver is INFO_ONLY |
+  | `freq` | MHz, must equal an entry of `dev.cpu.0.freq_levels` | **Built (phase 3).** Refused (78) if any `powerd`/`powerd++`/`powerdxx` process exists or the process table is unreadable (75); 69 when levels are `0`/absent (INFO_ONLY drivers); value read back |
   | `powerd` | `max\|min\|adaptive\|hiadaptive` | **Built (phase 2).** Find the daemon (exact `ki_comm`, both uids 0, `kern.proc.pathname` in a fixed 3-path list, no controlling tty, exactly one), SIGTERM, wait ≤4 s, `execv` the same path with its own argv (`kern.proc.args`) + `-a M -b M`; on failure restart the original argv. See §7.8–7.10 |
 - Every numeric argument parsed with `strtol`, full-string, range-checked.
   Sysctl names are built from validated integers into fixed buffers with
@@ -204,6 +204,18 @@ Resolved by reading the sources:
     environment stays empty (neither daemon reads it).
     Worst case ~10 s (stop 4 s + start 3 s + rollback 3 s); monbsd waits 12 s.
 
+11. **Frequency pinning (phase 3).** `kern_cpu.c` `cpufreq_curr_sysctl`: reads
+    `CPUFREQ_GET`, `sysctl_handle_int`, then for every cpufreq device
+    `CPUFREQ_LEVELS` and picks `best` by smallest `abs(levels[i].total_set.freq - freq)`
+    ("nearest"), then `CPUFREQ_SET(devs[n], &levels[best], CPUFREQ_PRIO_USER)` — the
+    priority powerd uses, so a running daemon re-sets the frequency on its next poll.
+    Hence the helper demands an exact listed value (no rounding surprises) and no daemon.
+    `cpufreq_levels_sysctl` prints `"%d/%d "` per level and `"0"` when there are none;
+    the power field may be `-1`. Drivers flagged `CPUFREQ_FLAG_INFO_ONLY` are skipped
+    when levels are collected (`kern_cpu.c`, "skipping info-only driver"), which is why
+    hwpstate_intel offers nothing here. The pin lasts until reboot or until a daemon
+    sets another frequency; `powerd` restores its start-up frequency when it exits.
+
 Remaining risk, stated plainly: a pid could in theory be recycled between the
 scan and `kill()` (a window of milliseconds; the target is re-validated by
 the scan immediately before), and if both the new start and the rollback fail
@@ -219,4 +231,4 @@ Still open (cannot be settled from sources alone; need a FreeBSD host):
 
 1. **DONE** — `monbsd-ctl` with `epp` and `cx` only + tests (`test_ctl_logic`, `test_ctl_client`); keys `e` / `x` in monbsd.
 2. **DONE** — `powerd` mode switching (verb `powerd`, key `p`, `tests/test_ctl_powerd.c`).
-3. `freq` (non-HWP, no powerd) last — least useful on modern hardware.
+3. **DONE** — `freq` (non-HWP, no powerd): verb `freq`, key `f`, tests in `tests/test_ctl_powerd.c`.

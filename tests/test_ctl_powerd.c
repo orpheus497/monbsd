@@ -1,6 +1,6 @@
 /*
- * Logic test for the "powerd" verb of src/monbsd-ctl.c against a fake process
- * table and fake kill/exec: which processes are trusted, how the running
+ * Logic test for the "powerd" and "freq" verbs of src/monbsd-ctl.c against a
+ * fake process table, fake kill/exec and a fake cpufreq sysctl pair: which processes are trusted, how the running
  * daemon's own arguments are reused, stop/start/rollback behaviour, and
  * argument validation. Uses a real fork() (so the child-side setup runs) with
  * execv, setuid & co. interposed; no privilege or hardware needed.
@@ -31,9 +31,13 @@ static pid_t next_pid;
 static char exlog[600];     /* absolute: the child chdir()s to / before exec */
 #define EXLOG exlog
 
+static const char *fl_levels;      /* dev.cpu.0.freq_levels, NULL = node missing */
+static int scan_fail;
+static int fl_freq, fl_writable, fl_ignore_write, nfreq_writes;
 static void reset(void) {
     memset(procs, 0, sizeof(procs)); nprocs = 0; memset(term_sent, 0, sizeof(term_sent));
-    kill9 = 0; ok_from = 1; next_pid = 900; unlink(EXLOG);
+    kill9 = 0; ok_from = 1;
+    scan_fail = 0; fl_levels = NULL; fl_freq = 0; fl_writable = 1; fl_ignore_write = 0; nfreq_writes = 0; next_pid = 900; unlink(EXLOG);
 }
 static struct fproc *add(pid_t pid, const char *comm, unsigned uid, uint64_t tdev,
                          const char *path, const char *args, size_t alen) {
@@ -62,12 +66,27 @@ static void sync_execs(void) {
 }
 
 int sysctlbyname(const char *n, void *o, size_t *ol, const void *nw, size_t nl) {
-    (void)n; (void)o; (void)ol; (void)nw; (void)nl; errno = ENOENT; return -1;
+    if (strcmp(n, "dev.cpu.0.freq_levels") == 0 && fl_levels != NULL && nw == NULL) {
+        size_t need = strlen(fl_levels) + 1;
+        if (*ol < need) { errno = ENOMEM; return -1; }
+        memcpy(o, fl_levels, need); *ol = need; return 0;
+    }
+    if (strcmp(n, "dev.cpu.0.freq") == 0 && fl_levels != NULL) {
+        if (nw != NULL) {
+            if (!fl_writable) { errno = EPERM; return -1; }
+            nfreq_writes++;
+            if (!fl_ignore_write) { int v; memcpy(&v, nw, sizeof(v)); fl_freq = v; }
+            return 0;
+        }
+        memcpy(o, &fl_freq, sizeof(fl_freq)); *ol = sizeof(fl_freq); return 0;
+    }
+    (void)nl; errno = ENOENT; return -1;
 }
 int sysctl(const int *mib, unsigned len, void *oldp, size_t *oldlenp, const void *newp, size_t newlen) {
     (void)newp; (void)newlen;
     sync_execs();
     if (len == 3 && mib[1] == KERN_PROC && mib[2] == KERN_PROC_ALL) {
+        if (scan_fail) { errno = EPERM; return -1; }
         struct kinfo_proc *kp = oldp; size_t n = 0;
         if (oldp == NULL) { *oldlenp = sizeof(struct kinfo_proc) * 8; return 0; }
         for (int i = 0; i < nprocs; i++) {
@@ -208,9 +227,40 @@ int main(void) {
     CHECK(exec_lines() == 2 && has_line(1, "/usr/sbin/powerd|powerd -n adaptive -p 100|cwd=/"),
           "rollback restarted the original configuration");
 
+    /* ---- freq: pin only to a listed level, only without a power daemon ---- */
+    CHECK(level_listed("3600/45000 2800/30000 1200/-1", 2800), "listed level found");
+    CHECK(level_listed("3600/45000 2800/30000 1200/-1", 1200), "level with unknown power (-1) found");
+    CHECK(level_listed("3600/45000 2800/30000 1200/-1", 3600), "first level found");
+    CHECK(!level_listed("3600/45000 2800/30000", 2900), "unlisted value (kernel would round) refused");
+    CHECK(!level_listed("3600/45000 2800/30000", 280), "prefix of a level is not a level");
+    CHECK(!level_listed("3600/45000 2800/30000", 800), "suffix of a level is not a level");
+    CHECK(!level_listed("3600/45000 junk/3 2800/1", 2800), "nothing after a malformed entry is trusted");
+    CHECK(!level_listed("3600/1 2800/30000x", 2800), "junk after the power field rejects the entry");
+    CHECK(!level_listed("3600 2800/30000", 3600), "entry without power field rejected");
+    CHECK(!level_listed("0", 0) && !level_listed("", 1000), "empty/zero list has no level");
+
+    reset(); seen_execs = 0; fl_levels = "3600/45000 2800/30000 1200/-1";
+    CHECK(do_freq(2800) == EX_OK && fl_freq == 2800 && nfreq_writes == 1, "pin to a listed level");
+    reset(); seen_execs = 0; fl_levels = "3600/45000 2800/30000";
+    CHECK(do_freq(2900) == EX_USAGE && nfreq_writes == 0, "unlisted level: nothing written");
+    reset(); seen_execs = 0; fl_levels = "0";
+    CHECK(do_freq(2800) == EX_UNAVAILABLE && nfreq_writes == 0, "levels \"0\" (INFO_ONLY driver): unavailable");
+    reset(); seen_execs = 0;
+    CHECK(do_freq(2800) == EX_UNAVAILABLE, "no cpufreq node: unavailable");
+    reset(); seen_execs = 0; fl_levels = "3600/45000 2800/30000"; GOOD;
+    CHECK(do_freq(2800) == EX_CONFIG && nfreq_writes == 0, "powerd running: refused, nothing written");
+    reset(); seen_execs = 0; fl_levels = "3600/45000 2800/30000";
+    add(500, "powerd++", 1001, (uint64_t)NODEV, "/tmp/x", ARGS("x"));
+    CHECK(do_freq(2800) == EX_CONFIG, "even a look-alike counts (fail closed)");
+    reset(); seen_execs = 0; fl_levels = "3600/45000 2800/30000"; scan_fail = 1;
+    CHECK(do_freq(2800) == EX_TEMPFAIL && nfreq_writes == 0, "process table unreadable: fail closed, nothing written");
+    reset(); seen_execs = 0; fl_levels = "3600/45000 2800/30000"; fl_writable = 0;
+    CHECK(do_freq(2800) == EX_NOPERM, "EPERM mapped");
+    reset(); seen_execs = 0; fl_levels = "3600/45000 2800/30000"; fl_ignore_write = 1; fl_freq = 3600;
+    CHECK(do_freq(2800) == EX_TEMPFAIL, "kernel did not take the value: reported, not hidden");
+
     unlink(EXLOG);
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
-    unlink(EXLOG);
     puts("test_ctl_powerd: all checks passed");
     return 0;
 }

@@ -98,7 +98,7 @@ int main(void) {
         CHECK(pd_ac_mode_from_args(a6, sizeof(a6) - 1) == 1, "--ac hadp");
         CHECK(pd_ac_mode_from_args(a7, sizeof(a7) - 1) == 1, "-b alone does not change AC mode");
     }
-    ctl_report("powerd mode max", 78); CHECK(strstr(g_ctl_msg, "not restartable"), "report 78");
+    ctl_report("powerd mode max", 78); CHECK(strstr(g_ctl_msg, "refused"), "report 78");
     ctl_report("powerd mode max", 71); CHECK(strstr(g_ctl_msg, "no power daemon running"), "report 71 is loud");
     fake("exit 0"); unlink("./monbsd_fake_ctl.log");
     d.powerd_pid = 0; d.powerd_running = 0; before = ncalls(); ctl_cycle_powerd(&d);
@@ -107,6 +107,25 @@ int main(void) {
     CHECK(ncalls() == before && strstr(g_ctl_msg, "both"), "both daemons: helper not called");
     d.powerd_running = 1; d.powerdxx_running = 0; d.powerd_pid = 321;   /* mode read fails here -> assume hiadaptive */
     ctl_cycle_powerd(&d); CHECK(last_call_is("powerd max") || last_call_is("powerd adaptive"), "powerd verb sent with a known mode");
+
+    /* freq stepping */
+    {
+        int lv[8];
+        CHECK(parse_freq_levels("3600/45000 2800/30000 1200/-1", lv, 8) == 3 && lv[0] == 3600 && lv[2] == 1200, "parse 3 levels");
+        CHECK(parse_freq_levels("0", lv, 8) == 0 && parse_freq_levels("", lv, 8) == 0, "no levels");
+        CHECK(parse_freq_levels("3600/1 junk", lv, 8) == 1, "stops at the first malformed entry");
+        fake("exit 0"); unlink("./monbsd_fake_ctl.log");
+        memset(&d, 0, sizeof(d));
+        strlcpy(d.freq_levels, "3600/45000 2800/30000 1200/-1", sizeof(d.freq_levels));
+        d.cpu_freq_ghz = 3.6; ctl_cycle_freq(&d); CHECK(last_call_is("freq 2800"), "3600 -> 2800");
+        d.cpu_freq_ghz = 2.8; ctl_cycle_freq(&d); CHECK(last_call_is("freq 1200"), "2800 -> 1200");
+        d.cpu_freq_ghz = 1.2; ctl_cycle_freq(&d); CHECK(last_call_is("freq 3600"), "lowest wraps to highest");
+        d.cpu_freq_ghz = 2.7; ctl_cycle_freq(&d); CHECK(last_call_is("freq 1200"), "off-level current snaps to nearest");
+        before = ncalls(); d.powerd_running = 1; ctl_cycle_freq(&d);
+        CHECK(ncalls() == before && strstr(g_ctl_msg, "stop powerd"), "powerd running: helper not called");
+        d.powerd_running = 0; d.freq_levels[0] = '\0'; ctl_cycle_freq(&d);
+        CHECK(ncalls() == before && strstr(g_ctl_msg, "hardware-managed"), "no levels: helper not called");
+    }
 
     /* hung helper is killed in ~3 s, not left running */
     fake("sleep 30");
