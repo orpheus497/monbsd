@@ -84,7 +84,7 @@ monbsd (unprivileged, UI)  --fork/execv-->  /usr/local/libexec/monbsd-ctl (setui
   | `epp` | `0..255` (UI offers presets 0, 64, 128, 255) | write `dev.hwpstate_{intel,amd}.N.epp` for N in `[0, hw.ncpu)`; driver chosen by reading `dev.cpu.0.freq_driver` (no caller-supplied names) |
   | `cx` | `C1`..`C8`/`Cmax` (regex `^C([1-8]|max)$`) | write `hw.acpi.cpu.cx_lowest` |
   | `freq` | MHz, must equal an entry of `dev.cpu.0.freq_levels` | refused (exit 75) if a `powerd`/`powerd++`/`powerdxx` process exists or driver is INFO_ONLY |
-  | `powerd` | `max\|min\|adaptive\|hiadaptive` | SIGTERM existing powerd (exact `ki_comm` match, same scan as monbsd), `execv("/usr/sbin/powerd", {"powerd","-a",m,"-b",m,NULL})`; powerd++ if that is what was running |
+  | `powerd` | `max\|min\|adaptive\|hiadaptive` | **Built (phase 2).** Find the daemon (exact `ki_comm`, both uids 0, `kern.proc.pathname` in a fixed 3-path list, no controlling tty, exactly one), SIGTERM, wait ≤4 s, `execv` the same path with its own argv (`kern.proc.args`) + `-a M -b M`; on failure restart the original argv. See §7.8–7.10 |
 - Every numeric argument parsed with `strtol`, full-string, range-checked.
   Sysctl names are built from validated integers into fixed buffers with
   `snprintf` and truncation checked.
@@ -177,6 +177,38 @@ Resolved by reading the sources:
    must be *shorter* than the kernel buffer (8 bytes for `cx_lowest`); the
    kernel NUL-terminates itself. The helper writes the validated ≤4-char text.
 
+8. **Why not `service -E flags=… onerestart` (revision of §7.2).** `flags`
+   *replaces* every option from `rc.conf`, so `-n`, `-p`, `-m/-M`, `-P` would
+   be lost; the powerd++ rc script has a different service name and could not
+   be told apart from a manually started daemon. Reusing the running daemon's
+   argv preserves everything. This is sound because both daemons assign on
+   each option, so the last `-a`/`-b` wins: `powerd.c` `getopt(argc, argv,
+   "a:b:i:m:M:Nn:p:P:r:s:v")` with `case 'a': parse_mode(optarg, &mode_ac, ch)`;
+   `powerd++.cpp` `read_args`: `case OE::MODE_AC: set_mode(AcLineState::ONLINE, getopt[1])`
+   with `set_mode` overwriting `target_freq`/`target_load`. Both accept the
+   spellings `max`, `min`, `adaptive`, `hiadaptive`; powerd++ also accepts
+   long options (`--ac=min`), which a later `-a` still overrides.
+9. **Which process may be trusted.** Anyone can name a process `powerd`.
+   `kern_proc.c` fills `ki_uid`/`ki_ruid`, and `ki_tdev = NODEV` when there is
+   no controlling tty (`kp->ki_tdev = NODEV` in `fill_kinfo_proc`). Both
+   daemons call `daemon(3)` (powerd: `daemon(0, 0)` unless `-v`; powerd++:
+   `daemon(0, 1)` unless `-f`), which does `setsid()`, so a genuine
+   background daemon has no tty; one with a tty was started in the
+   foreground and is refused (exit 78). `kern.proc.args` returns the argv strings
+   NUL-separated and `kern.proc.pathname` a NUL-terminated path
+   (`sysctl_kern_proc_args` / `sysctl_kern_proc_pathname`).
+10. **Credentials of the new daemon.** The helper's real uid is the caller's;
+    before `execv` the child does `setgroups(0)`, `setgid(0)`, `setuid(0)`
+    (permitted because euid is 0), `chdir("/")`, stdio to `/dev/null`, default
+    SIGPIPE, so the daemon is indistinguishable from one started by rc. The
+    environment stays empty (neither daemon reads it).
+    Worst case ~10 s (stop 4 s + start 3 s + rollback 3 s); monbsd waits 12 s.
+
+Remaining risk, stated plainly: a pid could in theory be recycled between the
+scan and `kill()` (a window of milliseconds; the target is re-validated by
+the scan immediately before), and if both the new start and the rollback fail
+no power daemon is left running (reported as exit 71, logged `FAILED`).
+
 Still open (cannot be settled from sources alone; need a FreeBSD host):
 
 - Behaviour of `monbsd-ctl` on real hardware (not built or run here).
@@ -186,5 +218,5 @@ Still open (cannot be settled from sources alone; need a FreeBSD host):
 ## 8. Phasing
 
 1. **DONE** — `monbsd-ctl` with `epp` and `cx` only + tests (`test_ctl_logic`, `test_ctl_client`); keys `e` / `x` in monbsd.
-2. `powerd` mode switching.
+2. **DONE** — `powerd` mode switching (verb `powerd`, key `p`, `tests/test_ctl_powerd.c`).
 3. `freq` (non-HWP, no powerd) last — least useful on modern hardware.

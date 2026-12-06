@@ -12,7 +12,7 @@ CTL= monbsd-ctl
 CTL_SRC= src/monbsd-ctl.c
 
 TEST_SRCS= tests/test_aperf.c tests/test_compile.c tests/test_cpuctl.c tests/test_cpuid.c tests/test_pci.c tests/test_statfs.c tests/test_uptime.c \
-	tests/test_pcie_logic.c tests/test_telemetry_logic.c tests/test_ctl_logic.c tests/test_ctl_client.c
+	tests/test_pcie_logic.c tests/test_telemetry_logic.c tests/test_ctl_logic.c tests/test_ctl_client.c tests/test_ctl_powerd.c
 TESTS= $(TEST_SRCS:.c=)
 
 BENCH_SRCS= benchmarks/bench.c benchmarks/bench_getifaddrs.c benchmarks/bench_opt.c

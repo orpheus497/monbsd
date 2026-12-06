@@ -9,9 +9,12 @@
  *   monbsd-ctl version
  *   monbsd-ctl epp <0..255>        energy/performance preference, all CPUs
  *   monbsd-ctl cx  <C1..C8|Cmax>   deepest allowed ACPI C-state
+ *   monbsd-ctl powerd <max|min|adaptive|hiadaptive>
+ *                                  restart the running powerd(8)/powerd++
+ *                                  with that AC and battery mode
  *
- * Phase 1 deliberately offers nothing else: no raw "name=value", no thermal
- * trip points, no passive-cooling switch, no AMD desired_performance.
+ * Deliberately nothing else: no raw "name=value", no thermal trip points,
+ * no passive-cooling switch, no AMD desired_performance.
  *
  * Install: mode 4750, owner root, group wheel (see the Makefile's
  * install-ctl). Authorization is the file mode plus a membership check on
@@ -24,12 +27,18 @@
  * request is logged to syslog(3) with the caller's real uid.
  *
  * Exit status (sysexits.h): 0 ok; 64 usage / invalid argument; 69 the
- * knob does not exist on this system; 75 transient failure (a later CPU
- * rejected a write); 77 not permitted.
+ * knob (or a running power daemon) does not exist; 75 transient failure (a
+ * later CPU rejected a write; a daemon did not stop or start in time); 77
+ * not permitted; 71 powerd restart and rollback both failed (no daemon is
+ * running); 78 the daemon cannot be restarted safely (several found,
+ * or attached to a terminal).
  */
 #include <sys/types.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/user.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -40,6 +49,7 @@
 #include <string.h>
 #include <sysexits.h>
 #include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CTL_VERSION "0.2.0"
@@ -154,6 +164,226 @@ static int do_cx(const char *state) {
     return EX_OK;
 }
 
+
+/*
+ * powerd mode switching.
+ *
+ * powerd(8) and powerd++ read their mode only from the command line and
+ * handle nothing but SIGINT/SIGTERM, so a mode change is "stop, start with
+ * new -a/-b". The running daemon's own argv is reused so the administrator's
+ * other options (-n, -p, -m/-M, -P, ...) survive: both daemons evaluate
+ * options in order and assign, so appending "-a M -b M" makes the last
+ * occurrence win (powerd.c: getopt loop assigns mode_ac/mode_battery;
+ * powerd++.cpp read_args: set_mode() overwrites the state).
+ *
+ * Trust: the target process is accepted only if its ki_comm is exactly
+ * powerd/powerd++/powerdxx AND both its uids are 0 AND its executable path
+ * (kern.proc.pathname) is one of three fixed absolute paths. A user cannot
+ * make a process that satisfies all three, so a process merely *named*
+ * powerd is never killed and never gives us arguments to exec.
+ */
+#define PD_ARGBUF 4096
+#define PD_MAXARGS 24
+#ifndef PD_STOP_SECS
+#define PD_STOP_SECS 4
+#endif
+#ifndef PD_START_SECS
+#define PD_START_SECS 3
+#endif
+
+static const char *const pd_paths[] = {
+    "/usr/sbin/powerd", "/usr/local/sbin/powerd++", "/usr/local/sbin/powerdxx", NULL
+};
+
+enum { PD_OK = 0, PD_NONE, PD_MANY, PD_FOREGROUND, PD_ERR };
+
+struct pd_found {
+    pid_t pid;
+    char path[PATH_MAX];
+    char args[PD_ARGBUF];
+    size_t argslen;
+};
+
+static int pd_comm_ok(const char *c) {
+    return strcmp(c, "powerd") == 0 || strcmp(c, "powerd++") == 0 || strcmp(c, "powerdxx") == 0;
+}
+
+static int pd_path_ok(const char *p) {
+    for (int i = 0; pd_paths[i] != NULL; i++)
+        if (strcmp(p, pd_paths[i]) == 0) return 1;
+    return 0;
+}
+
+static int pd_mode_ok(const char *m) {
+    return strcmp(m, "max") == 0 || strcmp(m, "min") == 0 ||
+           strcmp(m, "adaptive") == 0 || strcmp(m, "hiadaptive") == 0;
+}
+
+/* Finds the single genuine power daemon. Fills f only for PD_OK. */
+static int pd_find(struct pd_found *f) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    struct kinfo_proc *kp = NULL;
+    size_t len = 0;
+    int found = 0, tty = 0, rc = PD_ERR;
+    pid_t pid = 0;
+
+    for (int tries = 0; tries < 4; tries++) {
+        free(kp);
+        kp = NULL;
+        if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0) return PD_ERR;
+        len += len / 4 + sizeof(*kp) * 8;           /* processes may appear meanwhile */
+        if ((kp = malloc(len)) == NULL) return PD_ERR;
+        if (sysctl(mib, 3, kp, &len, NULL, 0) == 0) break;
+        if (errno != ENOMEM) { free(kp); return PD_ERR; }
+        if (tries == 3) { free(kp); return PD_ERR; }
+    }
+    for (size_t i = 0; i < len / sizeof(*kp); i++) {
+        if (!pd_comm_ok(kp[i].ki_comm)) continue;
+        if (kp[i].ki_uid != 0 || kp[i].ki_ruid != 0) continue;     /* impostor or not ours */
+        if (kp[i].ki_tdev != (uint64_t)NODEV) { tty++; continue; } /* foreground run */
+        found++;
+        pid = kp[i].ki_pid;
+    }
+    free(kp);
+    if (tty > 0) return PD_FOREGROUND;
+    if (found == 0) return PD_NONE;
+    if (found > 1) return PD_MANY;
+
+    {
+        int pm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, (int)pid};
+        int am[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ARGS, (int)pid};
+        size_t pl = sizeof(f->path), al = sizeof(f->args) - 1;
+        memset(f, 0, sizeof(*f));
+        if (sysctl(pm, 4, f->path, &pl, NULL, 0) != 0) return PD_ERR;
+        f->path[sizeof(f->path) - 1] = '\0';
+        if (!pd_path_ok(f->path)) return PD_NONE;      /* named powerd, but not the real thing */
+        if (sysctl(am, 4, f->args, &al, NULL, 0) != 0) return PD_ERR;
+        f->args[al] = '\0';
+        f->argslen = al;
+        f->pid = pid;
+        rc = PD_OK;
+    }
+    return rc;
+}
+
+/*
+ * Splits the NUL-separated argv text in place. Every token must be printable
+ * ASCII. Returns the token count (>=1) or -1. argv[0] is replaced by the
+ * basename of the verified executable path by the caller.
+ */
+static int pd_split(struct pd_found *f, char *tok[], int max) {
+    int n = 0;
+    char *p = f->args, *end = f->args + f->argslen;
+    while (p < end) {
+        if (n >= max) return -1;
+        tok[n++] = p;
+        for (; p < end && *p != '\0'; p++)
+            if (*p < 0x20 || *p > 0x7e) return -1;
+        p++;                                           /* skip the NUL */
+    }
+    return n >= 1 ? n : -1;
+}
+
+/* Waits (bounded) until pid no longer exists. */
+static int pd_wait_gone(pid_t pid, int secs) {
+    struct timespec ts = {0, 100000000};
+    for (int i = 0; i < secs * 10; i++) {
+        if (kill(pid, 0) == -1 && errno == ESRCH) return 0;
+        nanosleep(&ts, NULL);
+    }
+    return -1;
+}
+
+/*
+ * Starts the daemon as rc would: root credentials, "/" as cwd, stdio on
+ * /dev/null, default SIGPIPE. Both daemons fork into the background
+ * themselves (daemon(3)), so the child we fork is the intermediate process
+ * and exits at once with 0 on success; a foreground-capable option that keeps
+ * it alive is tolerated (we stop waiting after PD_START_SECS and verify by
+ * scan instead).
+ */
+static int pd_spawn(const char *path, char *const argv[]) {
+    struct timespec ts = {0, 100000000};
+    pid_t pid = fork();
+    int status;
+
+    if (pid == -1) return -1;
+    if (pid == 0) {
+        int nul = open("/dev/null", O_RDWR);
+        if (nul == -1) _exit(126);
+        if (dup2(nul, 0) == -1 || dup2(nul, 1) == -1 || dup2(nul, 2) == -1) _exit(126);
+        if (nul > 2) close(nul);
+        signal(SIGPIPE, SIG_DFL);
+        if (setgroups(0, NULL) != 0 || setgid(0) != 0 || setuid(0) != 0) _exit(126);
+        if (chdir("/") != 0) _exit(126);
+        execv(path, argv);
+        _exit(127);
+    }
+    for (int i = 0; i < PD_START_SECS * 10; i++) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+        if (w == -1 && errno != EINTR) return -1;
+        nanosleep(&ts, NULL);
+    }
+    return 0;           /* still running: judged by the scan */
+}
+
+/* A genuine daemon other than `old` (0: any) is up within PD_START_SECS. */
+static int pd_up(pid_t old) {
+    struct pd_found f;
+    struct timespec ts = {0, 100000000};
+    for (int i = 0; i < PD_START_SECS * 10; i++) {
+        if (pd_find(&f) == PD_OK && f.pid != old) return 1;
+        nanosleep(&ts, NULL);
+    }
+    return 0;
+}
+
+static int do_powerd(const char *mode) {
+    static struct pd_found f;
+    char *tok[PD_MAXARGS + 4], *nargv[PD_MAXARGS + 6], *oargv[PD_MAXARGS + 2];
+    char path[PATH_MAX], base[64];
+    int n, rc, no = 0, nn = 0;
+    pid_t old;
+
+    switch (pd_find(&f)) {
+    case PD_OK: break;
+    case PD_NONE: return EX_UNAVAILABLE;
+    case PD_MANY:
+    case PD_FOREGROUND: return EX_CONFIG;
+    default: return EX_TEMPFAIL;
+    }
+    n = pd_split(&f, tok, PD_MAXARGS);
+    if (n < 1) return EX_CONFIG;
+    old = f.pid;
+    strlcpy(path, f.path, sizeof(path));
+    strlcpy(base, strrchr(path, '/') + 1, sizeof(base));
+
+    oargv[no++] = base;                              /* rollback: the original arguments */
+    nargv[nn++] = base;                              /* new: the original, then the mode */
+    for (int i = 1; i < n; i++) { oargv[no++] = tok[i]; nargv[nn++] = tok[i]; }
+    oargv[no] = NULL;
+    nargv[nn++] = (char *)"-a"; nargv[nn++] = (char *)mode;
+    nargv[nn++] = (char *)"-b"; nargv[nn++] = (char *)mode;
+    nargv[nn] = NULL;
+
+    syslog(LOG_NOTICE, "uid=%u powerd restart pid=%d exe=%s mode=%s",
+        (unsigned)getuid(), (int)old, path, mode);
+
+    if (kill(old, SIGTERM) != 0)
+        return errno == ESRCH ? EX_TEMPFAIL : errno_to_exit(errno);
+    if (pd_wait_gone(old, PD_STOP_SECS) != 0) {
+        syslog(LOG_WARNING, "powerd pid=%d did not exit after SIGTERM", (int)old);
+        return EX_TEMPFAIL;                          /* never escalate to SIGKILL */
+    }
+    if (pd_spawn(path, nargv) == 0 && pd_up(old)) return EX_OK;
+
+    syslog(LOG_WARNING, "powerd did not start with mode %s; restoring original arguments", mode);
+    rc = (pd_spawn(path, oargv) == 0 && pd_up(old)) ? EX_TEMPFAIL : EX_OSERR;
+    syslog(LOG_WARNING, "powerd rollback %s", rc == EX_TEMPFAIL ? "succeeded" : "FAILED: no power daemon is running");
+    return rc;
+}
+
 /* ------------------------------ plumbing ------------------------------ */
 
 /* Descriptors 0-2 must exist, or a later open()/syslog socket could land on
@@ -169,7 +399,7 @@ static void secure_stdio(void) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "usage: monbsd-ctl version | epp <0-255> | cx <C1-C8|Cmax>\n");
+    fprintf(stderr, "usage: monbsd-ctl version | epp <0-255> | cx <C1-C8|Cmax> |\n       powerd <max|min|adaptive|hiadaptive>\n");
     return EX_USAGE;
 }
 
@@ -215,6 +445,15 @@ int main(int argc, char **argv) {
         }
         rc = do_cx(cx);
         syslog(LOG_NOTICE, "uid=%u cx=%s result=%d", (unsigned)getuid(), cx, rc);
+        return rc;
+    }
+    if (strcmp(argv[1], "powerd") == 0 && argc == 3) {
+        if (!pd_mode_ok(argv[2])) {
+            syslog(LOG_NOTICE, "uid=%u powerd rejected: invalid argument", (unsigned)getuid());
+            return usage();
+        }
+        rc = do_powerd(argv[2]);
+        syslog(LOG_NOTICE, "uid=%u powerd=%s result=%d", (unsigned)getuid(), argv[2], rc);
         return rc;
     }
     syslog(LOG_NOTICE, "uid=%u rejected: unknown verb or arity", (unsigned)getuid());

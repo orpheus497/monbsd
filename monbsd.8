@@ -217,7 +217,7 @@ The optional helper
 .Dq wheel ,
 by
 .Dq make install-ctl )
-performs the two supported changes:
+performs the supported changes:
 .Pp
 .Bl -tag -width "monbsd-ctl cx" -compact -offset indent
 .It Nm monbsd-ctl Cm epp Ar 0-255
@@ -231,6 +231,24 @@ AMD publishes the node only when CPPC is in use.
 .It Nm monbsd-ctl Cm cx Ar C1-C8|Cmax
 Write
 .Va hw.acpi.cpu.cx_lowest .
+.It Nm monbsd-ctl Cm powerd Ar max|min|adaptive|hiadaptive
+Restart the running
+.Xr powerd 8
+or powerd++ with that mode for both AC and battery.
+Neither daemon can change mode while running, so the process is sent
+.Dv SIGTERM
+(never
+.Dv SIGKILL ) ,
+and started again with its own previous arguments followed by
+.Fl a Ar mode Fl b Ar mode .
+The process must be named exactly powerd, powerd++ or powerdxx, run as root
+and execute
+.Pa /usr/sbin/powerd ,
+.Pa /usr/local/sbin/powerd++
+or
+.Pa /usr/local/sbin/powerdxx ;
+anything else is ignored.
+If the new daemon does not start, the original arguments are started again.
 .El
 .Pp
 Nothing else is accepted.
@@ -241,8 +259,11 @@ is logged with
 together with the caller's real uid.
 Exit status follows
 .Xr sysexits 3 :
-64 invalid argument, 69 not available on this system, 75 kernel refused,
-77 not permitted.
+64 invalid argument, 69 not available on this system (for powerd: none
+running), 75 kernel refused or daemon did not stop/start in time,
+71 powerd only: the new daemon and the rollback both failed to start, so none
+is running; 77 not permitted, 78 daemon cannot be restarted safely (several running, or
+attached to a terminal).
 .Sh INTERACTIVE COMMANDS
 The following keys can be used while
 .Nm
@@ -259,6 +280,12 @@ and Intel Speed Shift or AMD CPPC.
 .It Ic x
 Step the deepest allowed ACPI C-state (C1 up to the deepest supported).
 Requires the control helper.
+.It Ic p
+Step the power daemon's mode through adaptive, hiadaptive, maximum and
+minimum (AC and battery).
+The current AC mode is read from the running daemon's arguments.
+The daemon is restarted, which can take a few seconds.
+Requires the control helper and exactly one running power daemon.
 .El
 .Pp
 The result of the last command is shown on the status line.

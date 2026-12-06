@@ -81,6 +81,33 @@ int main(void) {
     before = ncalls(); d.cx_count = 0; ctl_cycle_cx(&d);
     CHECK(ncalls() == before, "no C-state info: helper not called");
 
+    /* powerd mode: current AC mode is read from the daemon's own argv */
+    {
+        static const char a1[] = "powerd\0-n\0adaptive\0-p\0" "100";
+        static const char a2[] = "powerd\0-a\0max\0-b\0min";
+        static const char a3[] = "powerd++\0--ac=minimum";
+        static const char a4[] = "powerd\0-amin\0-a\0adp";
+        static const char a5[] = "powerd\0-a\0bogus";
+        static const char a6[] = "powerd++\0--ac\0hadp";
+        static const char a7[] = "powerd\0-b\0max";
+        CHECK(pd_ac_mode_from_args(a1, sizeof(a1) - 1) == 1, "no -a: default hiadaptive");
+        CHECK(pd_ac_mode_from_args(a2, sizeof(a2) - 1) == 2, "-a max (battery -b ignored)");
+        CHECK(pd_ac_mode_from_args(a3, sizeof(a3) - 1) == 3, "--ac=minimum");
+        CHECK(pd_ac_mode_from_args(a4, sizeof(a4) - 1) == 0, "last -a wins; adp alias");
+        CHECK(pd_ac_mode_from_args(a5, sizeof(a5) - 1) == 1, "unknown mode ignored");
+        CHECK(pd_ac_mode_from_args(a6, sizeof(a6) - 1) == 1, "--ac hadp");
+        CHECK(pd_ac_mode_from_args(a7, sizeof(a7) - 1) == 1, "-b alone does not change AC mode");
+    }
+    ctl_report("powerd mode max", 78); CHECK(strstr(g_ctl_msg, "not restartable"), "report 78");
+    ctl_report("powerd mode max", 71); CHECK(strstr(g_ctl_msg, "no power daemon running"), "report 71 is loud");
+    fake("exit 0"); unlink("./monbsd_fake_ctl.log");
+    d.powerd_pid = 0; d.powerd_running = 0; before = ncalls(); ctl_cycle_powerd(&d);
+    CHECK(ncalls() == before && strstr(g_ctl_msg, "no power daemon"), "no daemon: helper not called");
+    d.powerd_running = d.powerdxx_running = 1; ctl_cycle_powerd(&d);
+    CHECK(ncalls() == before && strstr(g_ctl_msg, "both"), "both daemons: helper not called");
+    d.powerd_running = 1; d.powerdxx_running = 0; d.powerd_pid = 321;   /* mode read fails here -> assume hiadaptive */
+    ctl_cycle_powerd(&d); CHECK(last_call_is("powerd max") || last_call_is("powerd adaptive"), "powerd verb sent with a known mode");
+
     /* hung helper is killed in ~3 s, not left running */
     fake("sleep 30");
     time_t t0 = time(NULL);

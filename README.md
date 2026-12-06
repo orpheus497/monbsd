@@ -45,7 +45,7 @@ For a per-user install without setuid (reduced telemetry):
 make install-user
 ```
 
-Optional control helper (lets `e` / `x` change EPP and the Cx limit; members of group `wheel` only, override with `make CTL_GROUP=operator`):
+Optional control helper (lets `e` / `x` / `p` change EPP, the Cx limit and the powerd mode; members of group `wheel` only, override with `make CTL_GROUP=operator`):
 
 ```bash
 sudo make install-ctl
@@ -61,7 +61,7 @@ Simply run:
 monbsd
 ```
 
-Press `q` to exit. With the control helper installed: `e` cycles EPP, `x` cycles the Cx limit.
+Press `q` to exit. With the control helper installed: `e` cycles EPP, `x` cycles the Cx limit, `p` cycles the powerd/powerd++ mode (adaptive, hiadaptive, max, min; restarts the daemon with its other options kept).
 
 ## Configuration
 

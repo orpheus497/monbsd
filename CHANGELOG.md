@@ -4,6 +4,18 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
+### Added (control, phase 2)
+- `monbsd-ctl powerd <max|min|adaptive|hiadaptive>` and monbsd key `p`: restarts the
+  running powerd(8)/powerd++ with that AC and battery mode. The daemon's own
+  arguments are reused (so `-n`, `-p`, `-m/-M`, `-P`, ... survive) and `-a M -b M`
+  is appended; both daemons let the last occurrence win. Only a process that is
+  named powerd/powerd++/powerdxx, runs as root, and executes one of three fixed
+  absolute paths is ever signalled or used as a template. Refused if several
+  daemons run or one is attached to a terminal (exit 78). SIGTERM only, never
+  SIGKILL; if the new daemon does not come up, the original arguments are
+  restarted. `monbsd` reads the current AC mode from the daemon's argv and
+  steps adaptive, hiadaptive, max, min. Tests: `test_ctl_powerd`.
+
 ## [0.2.0] - 2026-12-06
 
 Compatibility release for current FreeBSD (kernel/driver sources of

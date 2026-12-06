@@ -194,6 +194,7 @@ struct mon_data {
     char cx_usage[128];
     int powerd_running;
     int powerdxx_running;
+    pid_t powerd_pid;          /* pid of the one power daemon seen, 0 if none/several */
     char bat_source[32];
     int bat_life;
     char bat_state[32];
@@ -905,7 +906,7 @@ static void ctl_say(const char *msg) {
  * /dev/null so the raw-mode terminal is never written to. A hung helper is
  * killed after ~3 s (allowed: its real uid is ours).
  */
-static int run_ctl(const char *verb, const char *arg) {
+static int run_ctl_t(const char *verb, const char *arg, int tenths) {
     pid_t pid = fork();
     if (pid == -1) return -1;
     if (pid == 0) {
@@ -916,7 +917,7 @@ static int run_ctl(const char *verb, const char *arg) {
         _exit(127);
     }
     int status = 0;
-    for (int i = 0; i < 30; i++) {
+    for (int i = 0; i < tenths; i++) {
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
         if (w == -1 && errno != EINTR) return -1;
@@ -927,6 +928,8 @@ static int run_ctl(const char *verb, const char *arg) {
     return -1;
 }
 
+static int run_ctl(const char *verb, const char *arg) { return run_ctl_t(verb, arg, 30); }
+
 static void ctl_report(const char *what, int rc) {
     char m[96];
     const char *why;
@@ -936,6 +939,8 @@ static void ctl_report(const char *what, int rc) {
     case 69:  why = "not available on this system"; break;
     case 75:  why = "kernel refused (see syslog)"; break;
     case 77:  why = "not permitted (need group wheel)"; break;
+    case 71:  why = "FAILED: no power daemon running, start it manually"; break;
+    case 78:  why = "daemon not restartable (several, or on a terminal)"; break;
     case 127: why = "monbsd-ctl not installed (make install-ctl)"; break;
     default:  why = "helper failed or timed out"; break;
     }
@@ -967,6 +972,62 @@ static void ctl_cycle_cx(struct mon_data *d) {
     snprintf(arg, sizeof(arg), "C%d", next);
     snprintf(what, sizeof(what), "Cx limit %s", arg);
     ctl_report(what, run_ctl("cx", arg));
+}
+
+/*
+ * 'p': cycle the power daemon's AC/battery mode. powerd(8) and powerd++ read
+ * the mode only from their command line, so the helper restarts the daemon
+ * (which can take several seconds; the helper bounds itself at ~10 s, so
+ * allow 12 s before giving up on it). The current AC mode is read from the
+ * daemon's own arguments (kern.proc.args, readable unprivileged): the last
+ * "-a X" / "-aX" / "--ac X" / "--ac=X" wins; with none given both daemons
+ * default to hiadaptive on AC.
+ */
+static const char *const pd_modes[] = {"adaptive", "hiadaptive", "max", "min"};
+
+static int pd_mode_index(const char *m) {
+    static const char *const alias[][2] = {
+        {"adaptive", "adp"}, {"hiadaptive", "hadp"}, {"maximum", "max"}, {"minimum", "min"}};
+    for (int i = 0; i < 4; i++)
+        if (strcmp(m, pd_modes[i]) == 0 || strcmp(m, alias[i][0]) == 0 || strcmp(m, alias[i][1]) == 0) return i;
+    return -1;
+}
+
+/* AC mode index from a NUL-separated argv text (len bytes, buf[len] == 0). */
+static int pd_ac_mode_from_args(const char *buf, size_t len) {
+    int cur = 1, want = 0;                      /* default: hiadaptive */
+    for (const char *p = buf; p < buf + len; p += strlen(p) + 1) {
+        const char *val = NULL;
+        if (want) { val = p; want = 0; }
+        else if (strcmp(p, "-a") == 0 || strcmp(p, "--ac") == 0) { want = 1; continue; }
+        else if (strncmp(p, "--ac=", 5) == 0) val = p + 5;
+        else if (strncmp(p, "-a", 2) == 0 && p[2] != '\0') val = p + 2;
+        if (val != NULL) { int i = pd_mode_index(val); if (i >= 0) cur = i; }
+    }
+    return cur;
+}
+
+static int powerd_ac_mode(pid_t pid) {
+    char buf[4096];
+    size_t len = sizeof(buf) - 1;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ARGS, (int)pid};
+    if (pid <= 0 || sysctl(mib, 4, buf, &len, NULL, 0) != 0) return -1;
+    buf[len] = '\0';
+    return pd_ac_mode_from_args(buf, len);
+}
+
+static void ctl_cycle_powerd(struct mon_data *d) {
+    if (d->powerd_pid <= 0) {
+        ctl_say(d->powerd_running && d->powerdxx_running ? "powerd: both daemons running, stop one"
+                                                         : "powerd: no power daemon running");
+        return;
+    }
+    int cur = powerd_ac_mode(d->powerd_pid);
+    if (cur < 0) cur = 1;
+    const char *next = pd_modes[(cur + 1) % 4];
+    char what[48];
+    snprintf(what, sizeof(what), "powerd mode %s", next);
+    ctl_report(what, run_ctl_t("powerd", next, 120));
 }
 
 /* ============================ GPU helpers ============================ */
@@ -1221,6 +1282,7 @@ void gather_data(struct mon_data *d) {
 
     static int cached_powerd = 0;
     static int cached_powerdxx = 0;
+    static pid_t cached_pdpid = 0;
 
     if (tick_count % 20 == 0) {
         /* Name-exact process scan via the kern.proc sysctl: unprivileged
@@ -1242,15 +1304,18 @@ void gather_data(struct mon_data *d) {
                 if (sysctl(mib, 3, kp, &len, NULL, 0) == 0) {
                     int found_powerd = 0;
                     int found_powerdxx = 0;
+                    int nfound = 0;
+                    pid_t fpid = 0;
                     int nproc = len / sizeof(struct kinfo_proc);
                     for (int i = 0; i < nproc; i++) {
                         int kind = power_daemon_kind(kp[i].ki_comm);
                         if (kind == 1) found_powerd = 1;
                         else if (kind == 2) found_powerdxx = 1;
-                        if (found_powerd && found_powerdxx) break;
+                        if (kind != 0) { nfound++; fpid = kp[i].ki_pid; }
                     }
                     cached_powerd = found_powerd;
                     cached_powerdxx = found_powerdxx;
+                    cached_pdpid = nfound == 1 ? fpid : 0;
                 }
                 free(kp);
             }
@@ -1259,6 +1324,7 @@ void gather_data(struct mon_data *d) {
 
     d->powerd_running = cached_powerd;
     d->powerdxx_running = cached_powerdxx;
+    d->powerd_pid = cached_pdpid;
 
     /* AC line: the same source powerd(8)/powerd++ poll (hw.acpi.acline). */
     size = sizeof(itmp);
@@ -2014,7 +2080,7 @@ int main() {
         move_cursor(term_height, 1);
         printf("%*s", term_width, "");
         move_cursor(term_height, 1);
-        printf(" 'q' quit | 'e' EPP | 'x' Cx | %s | Tick: %u", VERSION, ++tick_count);
+        printf(" 'q' quit | 'e' EPP | 'x' Cx | 'p' powerd | %s | Tick: %u", VERSION, ++tick_count);
         if (g_ctl_msg_until > tick_count && g_ctl_msg[0]) printf(" | %s", g_ctl_msg);
         printf("\033[?25h");    // Show cursor
         printf("\033[?2026l");  // End synchronized update
@@ -2024,6 +2090,7 @@ int main() {
             if (c == 'q' || c == 'Q' || c == 3) { clear_screen(); exit(0); }
             else if (c == 'e' || c == 'E') ctl_cycle_epp(&d);
             else if (c == 'x' || c == 'X') ctl_cycle_cx(&d);
+            else if (c == 'p' || c == 'P') ctl_cycle_powerd(&d);
         }
         usleep(100000);
     }
