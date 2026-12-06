@@ -4,13 +4,33 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
-### Documentation
-- Added a file-level architecture/privilege-model/memory-model overview and section banners
-  throughout `src/monbsd.c`, plus doc comments on every non-trivial function and on the
-  `struct mon_data` / history ring-buffer data structures.
-- Documented the privilege-dropping and setuid-root security model in `README.md`.
+## [0.2.0] - 2026-12-06
+
+Compatibility release for current FreeBSD (kernel/driver sources of
+`main` as of December 2026) and a deeper power/thermal view.
 
 ### Fixed
+- **powerdxx never detected:** sysutils/powerdxx installs the daemon as
+  `powerd++` (with a `powerdxx` symlink), and `ki_comm` carries whichever
+  name it was exec'd as. Matching now accepts `powerd`, `powerd++` and
+  `powerdxx` exactly; running both is flagged.
+- **PCI enumeration** no longer relies on a legacy CF8/CFC port scan through
+  `/dev/io` (privileged, blocked above securelevel 0, domain 0 only). It
+  uses `PCIOCGETCONF` on `/dev/pci` opened read-only, so it is unprivileged,
+  multi-domain and securelevel-proof; `pciconf -l` remains the fallback.
+  `/dev/io` is no longer opened at all.
+- **Intel integrated GPU:** frequency telemetry read `dev.drm[n].N.gt_cur_freq_mhz`,
+  which drm-kmod does not publish. i915 attributes are linuxkpi sysfs files
+  exposed as string sysctls: `sys.class.drm.cardN.gt_{cur,act}_freq_mhz`,
+  `gt_RP0_freq_mhz` and `gt.gt0.throttle_reason_status`. The drm unit is
+  matched to its PCI device via `dev.drmn.N.%parent`; a missing KMS driver
+  is reported as "No KMS driver".
+- **Thermal "State"** showed the *enable* flag of passive cooling (1 by
+  default), not whether cooling was engaged. It is now derived from the
+  hottest ACPI zone against its `_PSV`/`_HOT`/`_CRT` trip points.
+- `dev.cpu.0.freq` was read every tick; under `hwpstate_intel` each read
+  busy-waits ~1 ms with interrupts disabled (and takes Giant). Sampled every
+  5th tick now.
 - Guarded memory-usage percentage against a divide-by-zero (and resulting NaN display) when the
   `hw.physmem` sysctl fails and `mem_total` is 0.
 - Filesystems reporting 0 total blocks are skipped during disk enumeration rather than being
@@ -18,6 +38,29 @@ All notable changes to `monbsd` will be documented in this file.
 - Widened the active+wired page-count sum to `long long` before multiplying by the page size, to
   avoid a theoretical 32-bit unsigned integer wraparound when computing `mem_used` on systems
   with very large memory.
+
+### Added
+- CPU temperature from `dev.cpu.N.temperature` (coretemp/amdtemp; hottest
+  core, unprivileged) ahead of the MSR and ACPI sources; the source is shown.
+- TjMax and the sticky TCC-tripped flag (coretemp), ACPI zone with trip
+  points.
+- cpufreq control-plane view: `dev.cpu.0.freq_driver`, EPP for
+  `hwpstate_intel`/`hwpstate_amd`, AC line state, and an explicit
+  "hardware-managed" note when the driver offers no frequency levels.
+- PCIe link count and how many links have ASPM enabled.
+- `tests/test_pcie_logic.c` and `tests/test_telemetry_logic.c`: hardware-free
+  tests against a faked kernel interface.
+
+### Changed
+- `/dev/cpuctl0` is the only privileged resource left, and only affects the
+  APERF/MPERF live-frequency path.
+- Version 0.2.0.
+
+### Documentation
+- Added a file-level architecture/privilege-model/memory-model overview and section banners
+  throughout `src/monbsd.c`, plus doc comments on every non-trivial function and on the
+  `struct mon_data` / history ring-buffer data structures.
+- Documented the privilege-dropping and setuid-root security model in `README.md`.
 
 ## [0.1.2] - 2026-08-12
 

@@ -7,7 +7,8 @@ MANDIR= ${PREFIX}/man/man8
 TARGET= monbsd
 SRC= src/monbsd.c
 
-TEST_SRCS= tests/test_aperf.c tests/test_compile.c tests/test_cpuctl.c tests/test_cpuid.c tests/test_pci.c tests/test_statfs.c tests/test_uptime.c
+TEST_SRCS= tests/test_aperf.c tests/test_compile.c tests/test_cpuctl.c tests/test_cpuid.c tests/test_pci.c tests/test_statfs.c tests/test_uptime.c \
+	tests/test_pcie_logic.c tests/test_telemetry_logic.c
 TESTS= $(TEST_SRCS:.c=)
 
 BENCH_SRCS= benchmarks/bench.c benchmarks/bench_getifaddrs.c benchmarks/bench_opt.c
@@ -48,7 +49,7 @@ install-user: ${TARGET}
 	@if [ -n "$$HOME" ]; then \
 		mkdir -p "$$HOME/.local/bin" && \
 		install -m 755 ${TARGET} "$$HOME/.local/bin/${TARGET}" && \
-		echo "installed (no setuid: MSR/PCI telemetry limited)"; \
+		echo "installed (no setuid: MSR live-frequency path unavailable)"; \
 	else \
 		echo "\$$HOME is not set or empty; skipping user install."; \
 	fi

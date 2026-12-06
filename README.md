@@ -4,9 +4,9 @@
 
 ## Features
 
-- **Thermal Monitoring:** Real-time CPU temperature tracking, plus GPU telemetry where supported.
-- **Power Management:** Displays ACPI Cx state information, battery status, fan status, and `powerd` / `powerdxx` process detection.
-- **CPU & GPU Insights:** Live CPU frequency tracking, logical core count, GPU model detection, and per-GPU telemetry for supported devices.
+- **Thermal Monitoring:** Real-time CPU temperature (hottest core via `coretemp(4)`/`amdtemp(4)`), TjMax and TCC-trip state, ACPI thermal zone against its `_PSV`/`_HOT`/`_CRT` trip points, plus GPU telemetry where supported.
+- **Power Management:** Displays ACPI Cx state information, battery and AC-line status, fan status, `powerd` / `powerd++` (`powerdxx`) detection, the active `cpufreq(4)` driver and, under Intel Speed Shift / AMD CPPC, the energy/performance preference (EPP).
+- **CPU & GPU Insights:** Live CPU frequency tracking, logical core count, PCI / PCIe link and ASPM counts, GPU model detection, Intel i915 frequency/throttle telemetry (drm-kmod), and NVIDIA telemetry via `nvidia-smi`.
 - **Network & Storage:** Monitors active network interfaces with RX/TX rates and shows disk usage for selected FreeBSD mount points.
 - **Software Inventory:** Counts installed `pkg` packages, ports-tree packages, Linux compatibility binaries, and user-local executables.
 - **Laptop Centric:** Automatically resizes to the terminal and keeps the layout readable on smaller screens.
@@ -15,17 +15,17 @@
 
 - **FreeBSD:** Developed and tested on FreeBSD.
 - **FreeBSD release:** FreeBSD 14.0 or later is required because startup uses `clearenv(3)`.
-- **Architecture:** Full telemetry (MSR CPU temperatures, APERF/MPERF live frequency, direct PCI device counting) requires **amd64 or i386**. Other architectures build and run with reduced telemetry.
-- **Permissions:** For full telemetry, `monbsd` opens `/dev/cpuctl0` and `/dev/io` at startup. It is recommended to install it with setuid root (`make install`) or run it with `sudo`. Privileges are permanently dropped before the UI starts; only the two pre-opened, close-on-exec device descriptors are retained.
-- **Kernel module:** MSR CPU temperatures and APERF/MPERF live frequency require the `cpuctl` module - `kldload cpuctl`, or `cpuctl_load="YES"` in `/boot/loader.conf`. Without it, ACPI/sysctl fallbacks are used.
+- **Architecture:** MSR live frequency (APERF/MPERF) requires **amd64 or i386**. Every other probe is architecture-neutral; other architectures build and run with reduced telemetry.
+- **Permissions:** Everything except MSR live frequency works as an ordinary user, including PCI enumeration (`/dev/pci` is opened read-only). For the MSR path, `monbsd` opens `/dev/cpuctl0` at startup; install it setuid root (`make install`) or run it with `sudo`. Privileges are permanently dropped before the UI starts; only the pre-opened, close-on-exec descriptor is retained.
+- **Kernel modules (all optional):** `coretemp` (Intel) or `amdtemp` (AMD) provide `dev.cpu.N.temperature`; `cpuctl` enables the MSR path; `i915kms` / `amdgpu` from drm-kmod provide GPU state. Add e.g. `coretemp_load="YES"` to `/boot/loader.conf`.
 
-Without `/dev/cpuctl0` / `/dev/io` access, `monbsd` still runs with reduced telemetry:
+Without `/dev/cpuctl0` access, `monbsd` still runs:
 
-| Probe | Without device access |
-|-------|-----------------------|
-| CPU temperature | ACPI thermal zone sysctl (or `N/A` if none) |
+| Probe | Without `/dev/cpuctl0` |
+|-------|------------------------|
+| CPU temperature | `dev.cpu.N.temperature` (unaffected), else ACPI thermal zone, else `N/A` |
 | Live frequency | `dev.cpu.0.freq` |
-| PCI device count | enumerated via `pciconf -l` |
+| PCI / PCIe | unaffected (`/dev/pci`) |
 | Everything else | unchanged |
 
 ## Installation
@@ -37,7 +37,7 @@ make
 sudo make install
 ```
 
-This installs the binary to `/usr/local/bin/monbsd` setuid root. That privilege is only needed to open `/dev/cpuctl0` and `/dev/io` at startup; the program drops privileges before the UI starts.
+This installs the binary to `/usr/local/bin/monbsd` setuid root. That privilege is only needed to open `/dev/cpuctl0` at startup; the program drops privileges before the UI starts.
 
 For a per-user install without setuid (reduced telemetry):
 
@@ -64,8 +64,11 @@ Press `q` to exit.
 ## Notes
 
 - **"Ports" count:** packages whose `pkg` repository name is exactly `local` are counted as ports-tree installs. Packages built by poudriere/synth carry the builder's repository name and are not counted. `pkg` data refreshes about every 60 seconds; a failed query keeps the last known value, showing `N/A` until a query succeeds.
-- **Power daemons:** `powerd` and `powerdxx` are detected by an exact-name process scan via the `kern.proc` sysctl. Non-root runs need the default `security.bsd.see_other_uids=1` setting to see root-owned daemons.
-- **GPU telemetry:** The program enumerates GPUs from `pciconf -lv`. NVIDIA devices get temperature, utilization, and VRAM data through `nvidia-smi` when available. Non-NVIDIA GPUs currently expose model detection and DRM frequency sysctls where supported.
+- **Power daemons:** `powerd`, `powerd++` and `powerdxx` are detected by an exact-name process scan via the `kern.proc` sysctl. (The `sysutils/powerdxx` port installs the binary as `powerd++` and symlinks `powerdxx` to it; the process keeps whichever name it was started with.) Non-root runs need the default `security.bsd.see_other_uids=1` setting to see root-owned daemons. Under `hwpstate_intel` / `hwpstate_amd` the hardware picks the frequency and no `freq_levels` exist; monbsd shows the driver and EPP instead.
+- **Thermals:** "State" compares the hottest ACPI thermal zone with its own trip points; "TCC tripped" is the sticky `dev.cpu.0.coretemp.throttle_log` flag.
+- **PCI / PCIe:** counts come from `PCIOCGETCONF` on `/dev/pci` (all PCI domains); "PCIe Links" shows functions with a PCI Express capability and how many have ASPM enabled. If `/dev/pci` cannot be queried, `pciconf -l` is used and the PCIe row is omitted.
+- **GPU telemetry:** The program enumerates GPUs from `pciconf -lv`. NVIDIA devices get temperature, utilization, and VRAM data through `nvidia-smi` when available. Intel GPUs report requested/actual/maximum frequency and the throttle flag from drm-kmod's linuxkpi sysfs sysctls (`sys.class.drm.cardN.*`), matched to the PCI device through `dev.drmn.N.%parent`; with no KMS driver loaded the row says so. AMD GPUs currently show model and driver state only.
+- **Monitor only:** monbsd observes the power/thermal control plane; it never writes sysctls. Tune with `powerd(8)` / `powerd++` flags, `sysctl dev.hwpstate_intel.N.epp`, etc.
 
 ## Development
 
@@ -75,7 +78,7 @@ make check   # run tests; hardware tests SKIP (exit 77) without /dev access
 make bench   # build the benchmarks
 ```
 
-`make check` includes x86-specific tests (`test_compile`, `test_cpuid`, `test_cpuctl`, `test_aperf`, and `test_pci`) that exercise the privileged telemetry paths.
+`make check` includes x86-specific tests (`test_compile`, `test_cpuid`, `test_cpuctl`, `test_aperf`) that exercise the privileged telemetry paths, `test_pci` (live `/dev/pci` scan cross-checked against `pciconf -l`), and two hardware-free logic tests (`test_pcie_logic`, `test_telemetry_logic`) that run the real `src/monbsd.c` against a faked PCI ioctl and sysctl table.
 
 ## Architecture & Security Model
 
@@ -84,13 +87,13 @@ commented sections: terminal control, direct hardware access, subprocess helpers
 package-count thread, data gathering, and rendering. See the file header comment in
 `src/monbsd.c` for a full breakdown.
 
-Because `monbsd` reads CPU MSRs and PCI configuration space directly, it is normally installed
-setuid root. It needs that privilege only at startup: `main()` opens `/dev/cpuctl0` and
-`/dev/io` while the effective UID is still root and marks both close-on-exec, then permanently
+Because `monbsd` can read CPU MSRs directly, it may be installed setuid root. It needs that
+privilege only at startup: `main()` opens `/dev/cpuctl0` while the effective UID is still root
+and marks it close-on-exec, then permanently
 drops the effective, real and saved UID and GID back to the invoking user via
 `setresgid()`/`setresuid()` before the UI starts. A failed drop is fatal, so the render loop
 never runs with an elevated effective UID. Because credentials are checked at `open(2)` time,
-MSR and PCI reads keep working through the retained descriptors.
+MSR reads keep working through the retained descriptor.
 
 Since the drop targets the *real* UID, running `monbsd` as root (via `sudo`) legitimately leaves
 it as root. Two narrower mechanisms limit exposure regardless of how it was started:
@@ -113,4 +116,4 @@ This project is licensed under the 2-Clause BSD License. See the [LICENSE](LICEN
 
 ## Version
 
-v0.1.2
+v0.2.0
