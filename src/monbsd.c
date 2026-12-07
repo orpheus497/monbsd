@@ -1409,6 +1409,109 @@ static void read_intel_gpu(struct gpu_data *g, int drm_unit) {
     if (v >= 0) g->throttled = v != 0;
 }
 
+/* ============================== Battery ============================== */
+/*
+ * Source: sys/dev/acpica/acpi_battery.c and acpiio.h (FreeBSD main).
+ *  - hw.acpi.battery.{state,life} are int nodes whose handler calls
+ *    acpi_battery_get_battinfo() and *ignores its return value*; the node
+ *    exists once a battery driver attached (acpi_battery_init), so ENOENT
+ *    means "no battery driver", while any other outcome is a sample.
+ *  - acpi_battery_get_battinfo() resets the result to
+ *    state = ACPI_BATT_STAT_NOT_PRESENT, cap = -1 whenever a _BST/_BIX
+ *    call fails or returns invalid values ("If a battery is not installed,
+ *    we sometimes get strange values"), e.g. while the embedded controller
+ *    is busy right after the charger is plugged or unplugged.
+ *  - ACPI_BATT_STAT_NOT_PRESENT is ACPI_BATT_STAT_BST_MASK = 0x7, i.e.
+ *    DISCHARG|CHARGING|CRITICAL all set. It is a value, not a flag: testing
+ *    (state & NOT_PRESENT) is true for any single bit, so a discharging (1),
+ *    charging (2) or critical (4) battery was reported as "No battery".
+ * So: compare the masked state for equality, and treat a NOT_PRESENT sample
+ * or a failed read as transient for BAT_HOLD_CALLS calls (~3 s) after a good
+ * one, showing the last good values meanwhile.
+ */
+#define BAT_HOLD_CALLS 30
+
+static struct {
+    int have_good;                 /* a valid battery sample has been seen */
+    int misses;                    /* consecutive invalid samples since */
+    int life;
+    int state_bits;                /* last good hw.acpi.battery.state */
+} g_bat;
+
+static void battery_apply(struct mon_data *d, int bits, int life) {
+    d->has_battery = 1;
+    d->bat_life = life;
+    if ((bits & ACPI_BATT_STAT_INVALID) == ACPI_BATT_STAT_INVALID) {
+        strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
+        strlcpy(d->bat_state, "Invalid", sizeof(d->bat_state));
+    } else if (bits & ACPI_BATT_STAT_CRITICAL) {
+        strlcpy(d->bat_source, "Battery", sizeof(d->bat_source));
+        strlcpy(d->bat_state, "Critical", sizeof(d->bat_state));
+    } else if (bits & ACPI_BATT_STAT_DISCHARG) {
+        strlcpy(d->bat_source, "Battery", sizeof(d->bat_source));
+        strlcpy(d->bat_state, "Discharging", sizeof(d->bat_state));
+    } else if (bits & ACPI_BATT_STAT_CHARGING) {
+        strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
+        strlcpy(d->bat_state, "Charging", sizeof(d->bat_state));
+    } else {
+        strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
+        strlcpy(d->bat_state, life >= 100 ? "Full" : "Idle", sizeof(d->bat_state));
+    }
+}
+
+static void battery_absent(struct mon_data *d) {
+    d->has_battery = 0;
+    d->bat_life = -1;
+    strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
+    strlcpy(d->bat_state, "No battery", sizeof(d->bat_state));
+}
+
+static void battery_update(struct mon_data *d) {
+    int bits = 0, life = -1, have_state, have_life, nodes_absent;
+    size_t sz = sizeof(bits);
+
+    have_state = sysctlbyname("hw.acpi.battery.state", &bits, &sz, NULL, 0) == 0;
+    nodes_absent = !have_state && errno == ENOENT;
+    sz = sizeof(life);
+    have_life = sysctlbyname("hw.acpi.battery.life", &life, &sz, NULL, 0) == 0;
+    if (!have_life) { if (errno != ENOENT) nodes_absent = 0; life = -1; }
+    else if (life < 0 || life > 100) life = -1;      /* cap -1 = unknown */
+    if (nodes_absent && have_life) nodes_absent = 0; /* state node alone missing: use life */
+
+    if (nodes_absent) {                  /* really no battery driver: no hold */
+        g_bat.have_good = 0; g_bat.misses = 0;
+        battery_absent(d);
+        return;
+    }
+
+    if (have_state && (bits & ACPI_BATT_STAT_BST_MASK) != ACPI_BATT_STAT_NOT_PRESENT) {
+        /* A real sample. An unknown percentage keeps the last known one. */
+        if (life < 0 && g_bat.have_good) life = g_bat.life;
+        g_bat.have_good = 1; g_bat.misses = 0;
+        g_bat.life = life; g_bat.state_bits = bits;
+        battery_apply(d, bits, life);
+        return;
+    }
+
+    if (!have_state && have_life && life >= 0) {
+        /* Fallback when only the percentage node answers: the AC line says
+         * whether it is charging or being drained. */
+        int ac = d->acline;
+        g_bat.have_good = 1; g_bat.misses = 0; g_bat.life = life;
+        g_bat.state_bits = ac == 1 ? (life >= 100 ? 0 : ACPI_BATT_STAT_CHARGING) : ACPI_BATT_STAT_DISCHARG;
+        battery_apply(d, g_bat.state_bits, life);
+        return;
+    }
+
+    /* NOT_PRESENT sample or failed read: transient until proven otherwise. */
+    if (g_bat.have_good && ++g_bat.misses <= BAT_HOLD_CALLS) {
+        battery_apply(d, g_bat.state_bits, g_bat.life);      /* keep the last good values */
+        return;
+    }
+    g_bat.have_good = 0;
+    battery_absent(d);
+}
+
 /* ============================ Data gathering ============================ */
 /*
  * Refreshes every field of `d` for one render tick. Cheap sysctl(3)
@@ -1646,44 +1749,7 @@ void gather_data(struct mon_data *d) {
      * Changes only on driver (un)load, so poll rarely. */
     if (tick_count % 50 == 0) read_cpufreq_policy(d);   /* changes only on driver (un)load */
 
-    size = sizeof(itmp);
-    if (sysctlbyname("hw.acpi.battery.state", &itmp, &size, NULL, 0) == 0) {
-        if (itmp & ACPI_BATT_STAT_NOT_PRESENT) {
-            d->has_battery = 0;
-            d->bat_life = -1;
-            strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
-            strlcpy(d->bat_state, "No battery", sizeof(d->bat_state));
-        } else {
-            d->has_battery = 1;
-            size = sizeof(d->bat_life);
-            if (sysctlbyname("hw.acpi.battery.life", &d->bat_life, &size, NULL, 0) != 0)
-                d->bat_life = -1;
-            if ((itmp & ACPI_BATT_STAT_DISCHARG) && (itmp & ACPI_BATT_STAT_CHARGING)) {
-                strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
-                strlcpy(d->bat_state, "Invalid", sizeof(d->bat_state));
-            } else if (itmp & ACPI_BATT_STAT_CRITICAL) {
-                strlcpy(d->bat_source, "Battery", sizeof(d->bat_source));
-                strlcpy(d->bat_state, "Critical", sizeof(d->bat_state));
-            } else if (itmp & ACPI_BATT_STAT_DISCHARG) {
-                strlcpy(d->bat_source, "Battery", sizeof(d->bat_source));
-                strlcpy(d->bat_state, "Discharging", sizeof(d->bat_state));
-            } else if (itmp & ACPI_BATT_STAT_CHARGING) {
-                strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
-                strlcpy(d->bat_state, "Charging", sizeof(d->bat_state));
-            } else {
-                strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
-                if (d->bat_life >= 100)
-                    strlcpy(d->bat_state, "Full", sizeof(d->bat_state));
-                else
-                    strlcpy(d->bat_state, "Idle", sizeof(d->bat_state));
-            }
-        }
-    } else {
-        d->has_battery = 0;
-        d->bat_life = -1;
-        strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
-        strlcpy(d->bat_state, "No battery", sizeof(d->bat_state));
-    }
+    battery_update(d);
 
     if (tick_count % 50 == 0) {   /* changes only when a cpufreq driver (un)loads */
         size = sizeof(d->freq_levels);

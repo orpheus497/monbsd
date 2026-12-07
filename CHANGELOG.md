@@ -4,6 +4,17 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed (battery shown as "No battery")
+- Root cause: `ACPI_BATT_STAT_NOT_PRESENT` is `0x7` (DISCHARG|CHARGING|CRITICAL, `acpiio.h`), a value and not a flag.
+  monbsd tested `state & NOT_PRESENT`, true for any single bit, so a discharging (1), charging (2) or critical (4)
+  battery was reported as "No battery"; only an idle battery showed. The masked state is now compared for equality.
+- `acpi_battery_get_battinfo()` returns NOT_PRESENT with `life = -1` whenever `_BST`/`_BIX` fail briefly (for example
+  right after the charger is plugged or unplugged). Such a sample, or a failed read, now keeps the last good values for
+  about 3 s; `ENOENT` (no battery driver) or a persistent absence still reports "No battery". An unknown percentage
+  keeps the last known one; if only `hw.acpi.battery.life` answers, the AC line decides charging vs discharging.
+- New `tests/test_battery_logic.c` (a failed read between two good ones, hold expiry, the single-bit states). The
+  development shim had `NOT_PRESENT` as `0xff`, which hid the bug; it now matches the kernel header.
+
 ### Fixed (remaining review items)
 - powerd restart replaces earlier `-a`/`-b` options instead of accumulating them, and succeeds only after the launcher exited 0.
 - `pd_find` counts only candidates with a trusted executable path, so a stray root-owned `powerd` elsewhere no longer blocks the real one.
