@@ -33,6 +33,8 @@ int main(void) {
     n = feed_all("\033OQ", c);      CHECK(n == 0, "F2 (ESC O Q) is not quit");
     n = feed_all("\033[1;5C", c);   CHECK(n == 0, "Ctrl+Right is swallowed whole");
     n = feed_all("\033[2 q", c);   CHECK(n == 0, "CSI with an intermediate byte (DECSCUSR) ends at its final q");
+    n = feed_all("\033\003", c); CHECK(n == 1 && c[0] == 3, "Ctrl+C right after ESC still quits");
+    n = feed_all("\033[1\003", c); CHECK(n == 1 && c[0] == 3, "Ctrl+C inside a CSI still quits");
     n = feed_all("\033x", c);       CHECK(n == 0, "Alt+x is dropped");
     n = feed_all("\033[Ae", c);     CHECK(n == 1 && c[0] == 'e', "command right after a sequence works");
     n = feed_all("exfpqQ\003", c);  CHECK(n == 7 && c[0] == 'e' && c[5] == 'Q' && c[6] == 3, "plain commands pass");
@@ -40,12 +42,12 @@ int main(void) {
 
     /* two-press confirmation */
     struct mon_data d; memset(&d, 0, sizeof(d));
-    tick_count = 100; g_confirm_key = 0;
+    g_confirm_key = 0;
     CHECK(ctl_confirm('p', "prompt") == 0, "first press only arms");
     CHECK(strstr(g_ctl_msg, "prompt") != NULL, "prompt is shown");
     CHECK(ctl_confirm('p', "prompt") == 1, "second press confirms");
     CHECK(ctl_confirm('p', "prompt") == 0, "confirmation is consumed");
-    ctl_confirm('f', "p2"); tick_count += 31;
+    ctl_confirm('f', "p2"); g_confirm_deadline_ms = 0;      /* 3 s have passed */
     CHECK(ctl_confirm('f', "p2") == 0, "late second press does not confirm");
     ctl_confirm('p', "p3"); handle_command(&d, 'e');
     CHECK(g_confirm_key == 0, "another command cancels the pending confirmation");

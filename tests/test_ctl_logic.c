@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#define MONBSD_CTL_LOCK "./monbsd_test_ctl.lock"
 #define main ctl_main
 #include "../src/monbsd-ctl.c"
 #undef main

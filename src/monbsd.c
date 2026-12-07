@@ -302,9 +302,9 @@ static void term_restore(void) {          /* async-signal-safe; idempotent */
 
 static void term_enter(void) {            /* async-signal-safe; idempotent */
     if (g_term_active || !g_term_ready) return;
+    g_term_active = 1;      /* claim ownership first: a signal during entry still restores */
     tcsetattr(STDIN_FILENO, TCSANOW, &g_raw_termios);
     term_write("\033[?1049h\033[?25l\033[2J");
-    g_term_active = 1;
 }
 
 static void kill_children(void);          /* defined with popen_safe() */
@@ -464,7 +464,7 @@ double direct_cpu_temp(int ncpu, double acpi_temp, char *src, size_t srclen) {
     for (int i = 0; i < ncpu; i++) {
         snprintf(name, sizeof(name), "dev.cpu.%d.temperature", i);
         double t = read_ik_sysctl(name);
-        if (t < 0) { if (i == 0) break; else continue; }
+        if (t < 0) continue;              /* a failed core must not hide the others */
         if (t > hottest) hottest = t;
     }
     if (hottest >= 0) { strlcpy(src, "core", srclen); return hottest; }
@@ -1225,6 +1225,13 @@ static void ctl_cycle_freq(struct mon_data *d) {
     int lv[64], n = parse_freq_levels(d->freq_levels, lv, 64);
     if (n < 1) { ctl_say("Freq: no settable levels (hardware-managed)"); return; }
     if (d->powerd_running || d->powerdxx_running) { ctl_say("Freq: stop powerd/powerd++ first"); return; }
+    /* The cached reading is up to a second old: a quick second press would
+     * otherwise pick the level it just applied. Re-read it first. */
+    int live = 0;
+    size_t lsz = sizeof(live);
+    if (sysctlbyname("dev.cpu.0.freq", &live, &lsz, NULL, 0) == 0 && live > 0)
+        d->cpu_freq_ghz = live / 1000.0;
+    if (d->cpu_freq_ghz <= 0.0) { ctl_say("Freq: current frequency unavailable"); return; }
     int cur = (int)(d->cpu_freq_ghz * 1000.0 + 0.5), best = 0;
     for (int i = 1; i < n; i++)
         if (abs(lv[i] - cur) < abs(lv[best] - cur)) best = i;
@@ -1249,6 +1256,7 @@ static void key_reset(void) { g_key_state = 0; }
 
 /* Returns a command byte ('e','x','p','f','q','Q',3) or 0 for anything else. */
 static int key_feed(unsigned char c) {
+    if (c == 3) { g_key_state = 0; return 3; }     /* Ctrl+C always quits, even mid-sequence */
     switch (g_key_state) {
     case 0:
         if (c == 0x1b) { g_key_state = 1; return 0; }
@@ -1272,12 +1280,18 @@ static int key_feed(unsigned char c) {
  * command cancels. The prompt shows on the status line.
  */
 static int g_confirm_key = 0;
-static unsigned int g_confirm_until = 0;
+static long long g_confirm_deadline_ms = 0;      /* CLOCK_MONOTONIC: a suspend must expire it */
+
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static int ctl_confirm(int key, const char *prompt) {
-    if (g_confirm_key == key && tick_count <= g_confirm_until) { g_confirm_key = 0; return 1; }
+    if (g_confirm_key == key && mono_ms() <= g_confirm_deadline_ms) { g_confirm_key = 0; return 1; }
     g_confirm_key = key;
-    g_confirm_until = tick_count + 30;
+    g_confirm_deadline_ms = mono_ms() + 3000;
     ctl_say(prompt);
     return 0;
 }
@@ -2336,7 +2350,7 @@ static int chk_power_daemons(int *nd, int *ndxx) {
 }
 
 int run_check(FILE *o) {
-    char b[256], w[320];
+    char b[256], w[4096];
     size_t sz;
     g_chk_warn = g_chk_fail = 0;
 
@@ -2588,17 +2602,19 @@ int main(int argc, char **argv) {
 
         unsigned char kb[64];
         ssize_t nr;
-        int cmd = 0, quit = 0;
+        int cmd = 0, again = 0, quit = 0;
         key_reset();
         for (int reads = 0; reads < 16 && !quit && (nr = read(STDIN_FILENO, kb, sizeof(kb))) > 0; reads++) {
             for (ssize_t i = 0; i < nr; i++) {
                 int k = key_feed(kb[i]);
                 if (k == 'q' || k == 'Q' || k == 3) { quit = 1; break; }
                 if (k != 0 && cmd == 0) cmd = k;        /* one command per frame; type-ahead is dropped */
+                else if (k == cmd && (k == 'p' || k == 'f')) again = 1;   /* "pp": the confirming press */
             }
         }
         if (quit) exit(0);
         if (cmd != 0) handle_command(&d, cmd);
+        if (again) handle_command(&d, cmd);
         usleep(100000);
     }
     return 0;

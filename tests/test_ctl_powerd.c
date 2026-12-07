@@ -23,6 +23,7 @@
  * (size_t on glibc, int on FreeBSD). */
 static int fake_setgroups(long n, const void *g);
 #define setgroups(n, g) fake_setgroups((long)(n), (const void *)(g))
+#define MONBSD_CTL_LOCK "./monbsd_test_ctl.lock"
 #define main ctl_main
 #include "../src/monbsd-ctl.c"
 #undef main
@@ -228,6 +229,13 @@ int main(void) {
     CHECK(do_powerd("hiadaptive") == EX_OK, "powerd++ restart succeeds");
     CHECK(has_line(0, "/usr/local/sbin/powerd++|powerd++ --ac=min -P /var/run/x.pid -a hiadaptive -b hiadaptive|cwd=/|um=022|ign=0"),
           "powerd++ basename and options reused");
+
+    /* ---- a restarted daemon's own -a/-b are replaced, not accumulated ---- */
+    reset(); seen_execs = 0;
+    add(321, "powerd", 0, (uint64_t)NODEV, "/usr/sbin/powerd", ARGS("powerd\0-n\0adaptive\0-a\0min\0-bhiadaptive\0-p\0" "100"));
+    CHECK(do_powerd("max") == EX_OK, "restart of a daemon that already has -a/-b");
+    CHECK(has_line(0, "/usr/sbin/powerd|powerd -n adaptive -p 100 -a max -b max|cwd=/|um=022|ign=0"),
+          "old -a/-b dropped, so six changes cannot exceed the token limit");
 
     /* ---- daemon that ignores SIGTERM: no escalation, nothing started ---- */
     reset(); seen_execs = 0; GOOD; procs[0].dies_on_term = 0;

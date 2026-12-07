@@ -373,7 +373,9 @@ static int pd_start(const char *path, char *const argv[], pid_t old) {
                 return 0;
             }
         }
-        if (pd_find(&f) == PD_OK && f.pid != old) return 1;
+        /* Only after the launcher has exited 0 (daemon() detaches by exiting the
+         * parent): until then the process found may still be starting up. */
+        if (reaped && pd_find(&f) == PD_OK && f.pid != old) return 1;
         nanosleep(&ts, NULL);
     }
     return 0;
@@ -401,7 +403,15 @@ static int do_powerd(const char *mode) {
 
     oargv[no++] = base;                              /* rollback: the original arguments */
     nargv[nn++] = base;                              /* new: the original, then the mode */
-    for (int i = 1; i < n; i++) { oargv[no++] = tok[i]; nargv[nn++] = tok[i]; }
+    for (int i = 1; i < n; i++) {
+        int mode_opt = tok[i][0] == '-' && (tok[i][1] == 'a' || tok[i][1] == 'b');
+        oargv[no++] = tok[i];                        /* rollback keeps everything */
+        if (mode_opt && tok[i][2] == '\0' && i + 1 < n) oargv[no++] = tok[i + 1];
+        /* The new list drops any earlier -a/-b (value separate or attached) so
+         * repeated mode changes do not grow it past the token limit. */
+        if (mode_opt) { if (tok[i][2] == '\0') i++; continue; }
+        nargv[nn++] = tok[i];
+    }
     oargv[no] = NULL;
     nargv[nn++] = (char *)"-a"; nargv[nn++] = (char *)mode;
     nargv[nn++] = (char *)"-b"; nargv[nn++] = (char *)mode;
