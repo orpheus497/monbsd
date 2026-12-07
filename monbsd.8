@@ -1,4 +1,4 @@
-.Dd August 12, 2026
+.Dd December 6, 2026
 .Dt MONBSD 8
 .Os
 .Sh NAME
@@ -6,6 +6,10 @@
 .Nd system monitor for FreeBSD laptops
 .Sh SYNOPSIS
 .Nm
+.Op Fl c | Fl -check
+.Op Fl V | Fl -version
+.Op Fl h | Fl -help
+.Op Fl -no-lock
 .Sh DESCRIPTION
 .Nm
 is a lightweight terminal-based system monitor specifically designed for FreeBSD laptops.
@@ -31,6 +35,27 @@ ACPI states, battery status, and fan speed (where supported).
 .It
 Counts of installed packages and ports.
 .El
+.Sh OPTIONS
+.Bl -tag -width "-c, --check"
+.It Fl c , Fl -check
+Probe the system and print, for each optional dependency, whether it is
+available and the command that fixes it if not; exit status 1 only if
+FreeBSD itself cannot be identified.
+.It Fl V , Fl -version
+Print the version.
+.It Fl h , Fl -help
+Print usage.
+.It Fl -no-lock
+Do not take the per-user instance lock.
+.El
+.Pp
+The terminal must be at least 80 columns by 24 rows; a smaller one shows a
+notice.
+Only one instance runs per user: an exclusive
+.Xr flock 2
+on
+.Pa /tmp/monbsd.<uid>.lock
+is held for the life of the process and released by the kernel when it ends.
 .Sh ENVIRONMENT
 The environment is scrubbed with
 .Xr clearenv 3
@@ -54,49 +79,71 @@ All other environment variables are cleared.
 .Bl -tag -width "/dev/cpuctl0" -compact
 .It Pa /dev/cpuctl*
 Used for direct MSR access to read CPU temperature and performance counters.
-.It Pa /dev/io
-Used for direct PCI configuration space access.
+.It Pa /dev/pci
+Opened read-write while root for PCI enumeration and PCI Express link state (the kernel refuses configuration reads on a read-only descriptor; the device is root:wheel 0644). Without it the device count still works and the link state shows N/A.
+.It Pa /sys/class/drm
+Not a file: the linuxkpi sysctl subtree
+.Va sys.class.drm.cardN
+through which drm-kmod publishes i915 GPU frequencies.
 .El
 .Sh PRIVILEGES
-For full telemetry,
+Only the optional MSR path needs privilege:
 .Nm
-opens
+may be installed setuid root so that it can open
 .Pa /dev/cpuctl0
-and
-.Pa /dev/io
-at startup, which requires root; it is typically installed setuid root or run
-via
+at startup, which requires root; it is otherwise run unprivileged or via
 .Xr sudo 8 .
-Both descriptors are opened close-on-exec and, if the effective uid is 0,
+The descriptor is opened close-on-exec and, if the effective uid is 0,
 privileges are permanently dropped with
 .Xr setresgid 2
 and
 .Xr setresuid 2
 before the user interface starts; failure to drop is fatal (fail closed).
-The descriptors remain usable after the drop because credential checks happen
+The descriptor remains usable after the drop because credential checks happen
 at
 .Xr open 2
 time.
 .Pp
-When run without the ability to open those devices,
-.Nm
-continues with reduced telemetry: CPU temperature falls back to the ACPI
-thermal zone sysctl, live frequency falls back to
-.Va dev.cpu.0.freq ,
-and the PCI device count is enumerated with
-.Xr pciconf 8
-instead of direct configuration-space access.
+Everything else works unprivileged: CPU temperature
+.Pq Va dev.cpu.N.temperature ,
+cpufreq state, ACPI thermal zones, GPU sysctls and the PCI device count
+.Pq Pa /dev/pci ,
+which a read-only open serves.
+PCI Express link state needs the read-write open, which is root-only and
+refused at
+.Va kern.securelevel
+above zero; it then shows N/A.
+Direct
+.Pa /dev/io
+port access is no longer used.
+Without
+.Pa /dev/cpuctl0
+only the APERF/MPERF live frequency and the MSR temperature fallback are
+lost.
 .Pp
-MSR-based temperatures, APERF/MPERF live frequency, and direct PCI counting
-require the amd64 or i386 architecture; other architectures build and run
-with reduced telemetry.
-MSR telemetry additionally requires the
+Telemetry sources, in order of preference:
+.Bl -column "CPU temperature" "dev.cpu.N.temperature (coretemp/amdtemp)" -offset indent
+.It Sy Field Ta Sy Source
+.It CPU temperature Ta Va dev.cpu.N.temperature No (hottest core), MSR, ACPI zone
+.It Thermal state Ta Va hw.acpi.thermal.tzN._PSV/_HOT/_CRT No vs. hottest zone
+.It CPU frequency Ta Va dev.cpu.0.freq , No APERF/MPERF
+.It cpufreq driver Ta Va dev.cpu.0.freq_driver
+.It EPP Ta Va dev.hwpstate_intel.0.epp , dev.hwpstate_amd.0.epp
+.It AC line Ta Va hw.acpi.acline
+.It PCI / PCIe Ta Dv PCIOCGETCONF , PCIOCREAD No on Pa /dev/pci ; No then Xr pciconf 8
+.It Intel GPU Ta Va sys.class.drm.cardN.gt_*_freq_mhz
+.It NVIDIA GPU Ta Xr nvidia-smi 1
+.El
+.Pp
+MSR-based live frequency requires the amd64 or i386 architecture and the
 .Xr cpuctl 4
 module, which can be loaded with
 .Dq kldload cpuctl
 or via
 .Pa /boot/loader.conf .
-Without it, and without an ACPI thermal zone, CPU temperature is reported as
+Without it the live frequency is read from
+.Va dev.cpu.0.freq .
+Where no temperature source exists the CPU temperature is reported as
 .Dq N/A .
 .Sh TELEMETRY NOTES
 .Bl -dash -offset indent
@@ -116,33 +163,175 @@ overwrites the last known value, which is reported as
 .Dq N/A
 until a query succeeds.
 .It
-The PCI device count uses a direct configuration-space scan when
-.Pa /dev/io
-is open (amd64/i386, privileged), and otherwise falls back to
-.Xr pciconf 8 ,
-which works for any user on any architecture.
-The two enumerations may differ slightly (bridges, hot-plug visibility).
+The PCI device count comes from the kernel's own device list
+.Pq Dv PCIOCGETCONF
+and so covers every PCI domain; if
+.Pa /dev/pci
+cannot be queried it falls back to counting
+.Xr pciconf 8
+lines.
+.Dq PCIe Links
+counts functions with a PCI Express capability and, in parentheses, how many
+have ASPM (L0s/L1) enabled in their Link Control register; it is omitted when
+only the
+.Xr pciconf 8
+fallback was available.
 .It
 .Xr powerd 8
-and powerdxx status are detected by an exact-name process scan via the
+and powerd++ status are detected by an exact-name process scan via the
 .Va kern.proc
 sysctl.
+The sysutils/powerdxx port installs the daemon as
+.Pa powerd++
+with a
+.Pa powerdxx
+symlink, and the process keeps whichever name it was started as, so
+.Dq powerd ,
+.Dq powerd++
+and
+.Dq powerdxx
+are all recognised.
+Both running at once is flagged, since they are not meant to coexist.
 When run as a non-root user this requires the default
 .Va security.bsd.see_other_uids=1
 setting to see root-owned daemons.
+.It
+Under Intel Speed Shift
+.Xr hwpstate_intel 4
+or AMD CPPC (the
+.Dq cpufreq
+row shows the driver) the hardware chooses the frequency, no frequency levels
+are listed and
+.Xr powerd 8
+cannot steer it; the energy/performance preference (EPP, 0 = performance,
+the top of the scale = efficiency; 100 on FreeBSD 14.x and 15.0, 255 on main) is shown instead.
+.It
+Reading
+.Va dev.cpu.0.freq
+is not free under hwpstate_intel (the kernel measures the clock with
+interrupts disabled for about a millisecond), so it is sampled only every few
+ticks.
+.It
+The thermal state compares the hottest ACPI thermal zone with its own
+.Va _PSV ,
+.Va _HOT
+and
+.Va _CRT
+trip points.
+.Dq TCC tripped
+is the sticky
+.Va dev.cpu.0.coretemp.throttle_log
+flag (Intel only).
+.It
+GPU telemetry for Intel integrated graphics needs the drm-kmod i915 driver;
+without it the GPU row reads
+.Dq No KMS driver .
+The drm device is matched to its PCI device through
+.Va dev.drmn.N.%parent .
+Only frequency and throttle state are available; AMD GPUs currently show
+model and driver state only.
 .It
 On machines without an ACPI battery the battery section reports
 .Dq No battery
 and the charge bar is hidden.
 .El
+.Sh CONTROL HELPER
+.Nm
+never writes sysctls itself.
+The optional helper
+.Pa /usr/local/libexec/monbsd-ctl
+(installed setuid root, mode 4750, group
+.Dq wheel ,
+by
+.Dq make install )
+performs the supported changes:
+.Pp
+.Bl -tag -width "monbsd-ctl cx" -compact -offset indent
+.It Nm monbsd-ctl Cm epp Ar 0-255
+Write
+.Va dev.hwpstate_intel.N.epp
+or
+.Va dev.hwpstate_amd.N.epp
+for every CPU N; the driver is taken from
+.Va dev.cpu.0.freq_driver .
+AMD publishes the node only when CPPC is in use.
+.It Nm monbsd-ctl Cm cx Ar C1-C8|Cmax
+Write
+.Va hw.acpi.cpu.cx_lowest .
+.It Nm monbsd-ctl Cm freq Ar MHz
+Write
+.Va dev.cpu.0.freq ,
+which the kernel applies to every CPU.
+The value must be exactly one entry of
+.Va dev.cpu.0.freq_levels ;
+it is refused while a power daemon is running (which would undo it) and is
+unavailable on drivers without levels (Intel Speed Shift, AMD CPPC).
+The kernel is asked for the value back and a mismatch is reported.
+.It Nm monbsd-ctl Cm powerd Ar max|min|adaptive|hiadaptive
+Restart the running
+.Xr powerd 8
+or powerd++ with that mode for both AC and battery.
+Neither daemon can change mode while running, so the process is sent
+.Dv SIGTERM
+(never
+.Dv SIGKILL ) ,
+and started again with its own previous arguments followed by
+.Fl a Ar mode Fl b Ar mode .
+The process must be named exactly powerd, powerd++ or powerdxx, run as root
+and execute
+.Pa /usr/sbin/powerd ,
+.Pa /usr/local/sbin/powerd++
+or
+.Pa /usr/local/sbin/powerdxx ;
+anything else is ignored.
+If the new daemon does not start, the original arguments are started again.
+.El
+.Pp
+Nothing else is accepted.
+Arguments are parsed strictly, the environment is cleared, and every request
+is logged with
+.Xr syslog 3
+.Pq facility Dv LOG_AUTH
+together with the caller's real uid.
+Exit status follows
+.Xr sysexits 3 :
+64 invalid argument, 69 not available on this system (for powerd: none
+running), 75 kernel refused or daemon did not stop/start in time,
+71 powerd only: the new daemon and the rollback both failed to start, so none
+is running; 77 not permitted, 78 refused by policy (powerd: several running or attached
+to a terminal; freq: a power daemon is running).
 .Sh INTERACTIVE COMMANDS
 The following keys can be used while
 .Nm
-is running:
+is running (the arrow, Home, End and function keys are ignored):
 .Bl -tag -width "q, Q, Ctrl+C" -compact
 .It Ic q, Q, Ctrl+C
 Exit the program.
+.It Ic e
+Step the energy/performance preference (EPP) through 0, a quarter, a half and all of the scale (0/25/50/100 or 0/64/128/255, as the kernel states) on
+all CPUs.
+Requires the control helper (see
+.Sx CONTROL HELPER )
+and Intel Speed Shift or AMD CPPC.
+.It Ic x
+Step the deepest allowed ACPI C-state (C1 up to the deepest supported).
+Requires the control helper.
+.It Ic f
+Pin all CPUs to the next lower frequency level, wrapping to the highest.
+Requires the control helper, a driver that lists frequency levels, and no
+running power daemon.
+.It Ic p
+Step the power daemon's mode through adaptive, hiadaptive, maximum and
+minimum (AC and battery).
+The current AC mode is read from the running daemon's arguments.
+The daemon is restarted, which can take a few seconds.
+Pressing the key a second time within about three seconds confirms; the same applies to
+.Ic f .
+Requires the control helper and exactly one running power daemon.
 .El
+.Pp
+The result of the last command is shown on the status line.
+Changes last until reboot.
 .Sh EXIT STATUS
 .Bl -tag -width "128+signo" -compact
 .It 0
@@ -157,8 +346,13 @@ Terminated by a signal; the terminal is restored before exiting.
 .Sh SEE ALSO
 .Xr sysctl 8 ,
 .Xr pciconf 8 ,
+.Xr pci 4 ,
 .Xr pkg 8 ,
 .Xr powerd 8 ,
+.Xr cpufreq 4 ,
+.Xr coretemp 4 ,
+.Xr amdtemp 4 ,
+.Xr hwpstate_intel 4 ,
 .Xr cpuctl 4
 .Sh AUTHORS
 .An orpheus497

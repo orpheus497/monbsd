@@ -4,13 +4,130 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
-### Documentation
-- Added a file-level architecture/privilege-model/memory-model overview and section banners
-  throughout `src/monbsd.c`, plus doc comments on every non-trivial function and on the
-  `struct mon_data` / history ring-buffer data structures.
-- Documented the privilege-dropping and setuid-root security model in `README.md`.
+### Fixed (verified against the kernel source)
+- EPP scale: `hwpstate_intel` takes percentages 0-100 on releng/14.0-14.3, stable/14, releng/15.0 and stable/15 and
+  raw 0-255 only on main (verified in `hwpstate_intel.c`); the node description states which. monbsd and the helper
+  read it (`sysctl.oiddescr`), offer 0/25/50/100 or 0/64/128/255 accordingly, and the helper refuses a value above
+  the scale instead of collecting EINVAL from every CPU. `hwpstate_amd` has no `epp` node before main.
+- PCIe/ASPM: `pci_ioctl()` returns `EPERM` to `PCIOCREAD` on a read-only `/dev/pci` descriptor, and `/dev/pci` is
+  root:wheel 0644, so the counts were always 0. monbsd now opens `/dev/pci` read-write at startup while root and keeps
+  the descriptor after the privilege drop (like `/dev/cpuctl0`); without it the row shows `N/A (needs root)`.
+
+### Fixed (battery shown as "No battery")
+- Root cause: `ACPI_BATT_STAT_NOT_PRESENT` is `0x7` (DISCHARG|CHARGING|CRITICAL, `acpiio.h`), a value and not a flag.
+  monbsd tested `state & NOT_PRESENT`, true for any single bit, so a discharging (1), charging (2) or critical (4)
+  battery was reported as "No battery"; only an idle battery showed. The masked state is now compared for equality.
+- `acpi_battery_get_battinfo()` returns NOT_PRESENT with `life = -1` whenever `_BST`/`_BIX` fail briefly (for example
+  right after the charger is plugged or unplugged). Such a sample, or a failed read, now keeps the last good values for
+  about 3 s; `ENOENT` (no battery driver) or a persistent absence still reports "No battery". An unknown percentage
+  keeps the last known one; if only `hw.acpi.battery.life` answers, the AC line decides charging vs discharging.
+- New `tests/test_battery_logic.c` (a failed read between two good ones, hold expiry, the single-bit states). The
+  development shim had `NOT_PRESENT` as `0xff`, which hid the bug; it now matches the kernel header.
+
+### Fixed (full-PR review)
+- powerd restart: a daemon kept in the foreground (never exits its launcher) is accepted once its pid is seen alive
+  on three polls; a launcher that never became a daemon is terminated before the rollback, so the rollback cannot
+  start a duplicate.
+
+### Fixed (remaining review items)
+- powerd restart replaces earlier `-a`/`-b` options instead of accumulating them, and succeeds only after the launcher exited 0.
+- `pd_find` counts only candidates with a trusted executable path, so a stray root-owned `powerd` elsewhere no longer blocks the real one.
+- Thermal state is `N/A` when no ACPI zone is readable; a core that fails to report no longer hides the others.
+- Frequency table: `"0"` (no settable levels) is shown as hardware-managed, a failed read as "no cpufreq driver".
+- Intel GPU: telemetry is read only from the GPU's own DRM node (never another card's), re-validated every ~5 s so a driver detach is noticed; requested frequency is shown when it differs from the actual one.
+- `f` re-reads the current frequency before choosing the next level.
+
+### Fixed (robustness and onboarding)
+- Terminal: alternate screen, raw mode restored by one async-signal-safe path on normal exit,
+  SIGINT/TERM/HUP, fatal signals (SEGV, BUS, FPE, ILL, ABRT, QUIT, SYS) and `exit()`; SIGTSTP/SIGCONT
+  suspend and resume cleanly; a closed terminal (SIGPIPE/write error) ends the program.
+- Refresh: one `write(2)` per frame inside synchronized-update escapes; the footer is cut to
+  width-1 so it can never wrap and scroll the screen; below 80x24 a notice replaces the layout;
+  columns are no longer forced wider than the terminal; the per-frame cursor-show and the changing
+  tick counter are gone.
+- Input: escape sequences (arrows, End, F1/F2) are swallowed whole instead of triggering `f`/`p`/quit;
+  commands are lowercase only; `p` and `f` need a second press; type-ahead is dropped, one command per frame.
+- Single instance: per-user `flock` lock (`--no-lock` to override); the helper serializes verbs with
+  `/var/run/monbsd-ctl.lock` so two restarts of powerd cannot race.
+- Child processes: pipes are close-on-exec, every `popen_safe` child is tracked and killed at exit.
+- New `monbsd --check` lists every optional dependency with the fix command, plus `--help`/`--version`;
+  README has a dependency table; man page has OPTIONS.
+- New `tests/test_ui_logic.c` (keys, confirmation, footer width, lock, check).
+
+### Changed
+- `sudo make install` now installs monbsd, the control helper and the man page in one step
+  (`install-ctl` / `uninstall-ctl` are gone); `sudo make uninstall` removes all of it.
+
+### Fixed (second review)
+- `sudo make install CTL_GROUP=... PREFIX=...` now takes effect: `install` always rebuilds, because
+  both values are compiled into the binaries.
+- `p` draws a "restarting powerd..." line before the blocking helper call and discards keys typed
+  while it ran.
+- `test_ctl_logic` now drives the helper's `main()`: verb dispatch, arity, validation and the
+  ignored signals.
+
+### Fixed (review of the control helper)
+- `monbsd-ctl` ignores SIGINT/SIGHUP/SIGTERM/SIGQUIT so Ctrl+C or a closed terminal
+  cannot kill it between stopping and restarting powerd; the restarted daemon gets default
+  signals and umask 022 instead of the helper's 077.
+- powerd restart: one shared deadline for each start attempt (worst case ~10 s, was up to 16 s);
+  monbsd waits 14 s.
+- `epp`: a missing CPU unit in the middle no longer ends the fan-out; if fewer units than
+  `kern.smp.cpus` were written the helper exits 75 instead of reporting success.
+- `freq`: a levels string over 1 KiB is a temporary failure, not "unavailable" (buffers enlarged).
+- `p` after a restart rescans for the new daemon, and an unreadable current mode is
+  reported ("was unknown") instead of guessed.
+- A thermal zone with an implausible reading no longer hides later zones.
+- `tests/test_ctl_powerd.c` compiles on FreeBSD (`setgroups` prototype differs from glibc).
+
+### Added (control, phase 3)
+- `monbsd-ctl freq <MHz>` and monbsd key `f`: pins all CPUs to a frequency listed in
+  `dev.cpu.0.freq_levels` (the key steps down through the levels, wrapping to the highest).
+  The value must equal a listed level exactly, because the kernel otherwise rounds to the
+  nearest. Refused while any process is named powerd/powerd++/powerdxx (it uses the same
+  `CPUFREQ_PRIO_USER` priority and would undo the pin) and fails closed if the process
+  table cannot be read; unavailable on hwpstate_intel / AMD CPPC, which publish no levels.
+  The value is read back and a mismatch is reported. Tests: `test_ctl_powerd`.
+
+### Added (control, phase 2)
+- `monbsd-ctl powerd <max|min|adaptive|hiadaptive>` and monbsd key `p`: restarts the
+  running powerd(8)/powerd++ with that AC and battery mode. The daemon's own
+  arguments are reused (so `-n`, `-p`, `-m/-M`, `-P`, ... survive) and `-a M -b M`
+  is appended; both daemons let the last occurrence win. Only a process that is
+  named powerd/powerd++/powerdxx, runs as root, and executes one of three fixed
+  absolute paths is ever signalled or used as a template. Refused if several
+  daemons run or one is attached to a terminal (exit 78). SIGTERM only, never
+  SIGKILL; if the new daemon does not come up, the original arguments are
+  restarted. `monbsd` reads the current AC mode from the daemon's argv and
+  steps adaptive, hiadaptive, max, min. Tests: `test_ctl_powerd`.
+
+## [0.2.0] - 2026-12-06
+
+Compatibility release for current FreeBSD (kernel/driver sources of
+`main` as of December 2026) and a deeper power/thermal view.
 
 ### Fixed
+- **powerdxx never detected:** sysutils/powerdxx installs the daemon as
+  `powerd++` (with a `powerdxx` symlink), and `ki_comm` carries whichever
+  name it was exec'd as. Matching now accepts `powerd`, `powerd++` and
+  `powerdxx` exactly; running both is flagged.
+- **PCI enumeration** no longer relies on a legacy CF8/CFC port scan through
+  `/dev/io` (privileged, blocked above securelevel 0, domain 0 only). It
+  uses `PCIOCGETCONF` on `/dev/pci` opened read-only, so it is unprivileged,
+  multi-domain and securelevel-proof; `pciconf -l` remains the fallback.
+  `/dev/io` is no longer opened at all.
+- **Intel integrated GPU:** frequency telemetry read `dev.drm[n].N.gt_cur_freq_mhz`,
+  which drm-kmod does not publish. i915 attributes are linuxkpi sysfs files
+  exposed as string sysctls: `sys.class.drm.cardN.gt_{cur,act}_freq_mhz`,
+  `gt_RP0_freq_mhz` and `gt.gt0.throttle_reason_status`. The drm unit is
+  matched to its PCI device via `dev.drmn.N.%parent`; a missing KMS driver
+  is reported as "No KMS driver".
+- **Thermal "State"** showed the *enable* flag of passive cooling (1 by
+  default), not whether cooling was engaged. It is now derived from the
+  hottest ACPI zone against its `_PSV`/`_HOT`/`_CRT` trip points.
+- `dev.cpu.0.freq` was read every tick; under `hwpstate_intel` each read
+  busy-waits ~1 ms with interrupts disabled (and takes Giant). Sampled every
+  5th tick now.
 - Guarded memory-usage percentage against a divide-by-zero (and resulting NaN display) when the
   `hw.physmem` sysctl fails and `mem_total` is 0.
 - Filesystems reporting 0 total blocks are skipped during disk enumeration rather than being
@@ -18,6 +135,35 @@ All notable changes to `monbsd` will be documented in this file.
 - Widened the active+wired page-count sum to `long long` before multiplying by the page size, to
   avoid a theoretical 32-bit unsigned integer wraparound when computing `mem_used` on systems
   with very large memory.
+
+### Added
+- CPU temperature from `dev.cpu.N.temperature` (coretemp/amdtemp; hottest
+  core, unprivileged) ahead of the MSR and ACPI sources; the source is shown.
+- TjMax and the sticky TCC-tripped flag (coretemp), ACPI zone with trip
+  points.
+- cpufreq control-plane view: `dev.cpu.0.freq_driver`, EPP for
+  `hwpstate_intel`/`hwpstate_amd`, AC line state, and an explicit
+  "hardware-managed" note when the driver offers no frequency levels.
+- PCIe link count and how many links have ASPM enabled.
+- `tests/test_pcie_logic.c` and `tests/test_telemetry_logic.c`: hardware-free
+  tests against a faked kernel interface.
+
+### Added (control)
+- Optional setuid helper `monbsd-ctl` (installed by `make install`, mode 4750 root:wheel) and
+  monbsd keys `e` (EPP presets 0/64/128/255 on all CPUs) and `x` (Cx limit). Closed verb set,
+  strict argument parsing, cleared environment, syslog audit. Design and source citations:
+  `docs/CONTROL-DESIGN.md`. Tests: `test_ctl_logic`, `test_ctl_client`.
+
+### Changed
+- `/dev/cpuctl0` is the only privileged resource left, and only affects the
+  APERF/MPERF live-frequency path.
+- Version 0.2.0.
+
+### Documentation
+- Added a file-level architecture/privilege-model/memory-model overview and section banners
+  throughout `src/monbsd.c`, plus doc comments on every non-trivial function and on the
+  `struct mon_data` / history ring-buffer data structures.
+- Documented the privilege-dropping and setuid-root security model in `README.md`.
 
 ## [0.1.2] - 2026-08-12
 

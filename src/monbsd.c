@@ -38,6 +38,10 @@
 #include <sys/user.h>
 #include <pthread.h>
 #include <sys/wait.h>
+#include <sys/pciio.h>
+#include <sys/file.h>
+#include <grp.h>
+#include <dev/pci/pcireg.h>
 
 /*
  * monbsd - terminal-based system monitor for FreeBSD laptops.
@@ -46,10 +50,13 @@
  * ------------
  *  1. Terminal control  - raw-mode setup/teardown, cursor/color escapes,
  *                          SIGWINCH-driven resize handling.
- *  2. Hardware access   - direct MSR reads via /dev/cpuctl0 and raw PCI
- *                          config-space I/O via /dev/io. Both descriptors
- *                          must be opened with an elevated effective uid
- *                          (see "Privilege model" below).
+ *  2. Hardware access   - kernel-provided sysctl telemetry first (cpufreq,
+ *                          coretemp/amdtemp, ACPI thermal zones, drm-kmod
+ *                          sysfs nodes), PCI enumeration through /dev/pci
+ *                          (PCIOCGETCONF/PCIOCREAD), and - only as an
+ *                          optional extra - direct MSR reads via
+ *                          /dev/cpuctl0, which must be opened with an
+ *                          elevated effective uid (see "Privilege model").
  *  3. Subprocess helpers - privilege-dropping fork/exec wrappers used to
  *                          invoke read-only system utilities (pkg,
  *                          pciconf, swapinfo, nvidia-smi) without a shell.
@@ -70,13 +77,14 @@
  *
  * Privilege model
  * ----------------
- * monbsd is normally installed setuid root (see the Makefile's `install`
- * target) so that it can open /dev/cpuctl0 and /dev/io. Those two
- * descriptors are opened once, early in main(), while the effective uid
- * is still root, and with O_CLOEXEC so that no forked child inherits
- * them. Because credentials are checked at open(2) time, the later
- * RDMSR ioctls and I/O-port reads keep working once the descriptors are
- * held. main() then permanently drops the effective, real and saved gid
+ * monbsd may be installed setuid root (see the Makefile's `install`
+ * target) so that it can open /dev/cpuctl0. That descriptor is opened
+ * once, early in main(), while the effective uid is still root, and with
+ * O_CLOEXEC so that no forked child inherits it. Because credentials are
+ * checked at open(2) time, the later RDMSR ioctls keep working once the
+ * descriptor is held. Everything else (including PCI enumeration, which
+ * opens /dev/pci read-only; mode 0644) works unprivileged, but PCIe link
+ * detail needs a read-write /dev/pci, opened while root. main() then permanently drops the effective, real and saved gid
  * and uid back to the invoking user's (setresgid/setresuid) before the
  * UI starts, and treats a failed drop as fatal - so the render loop does
  * not run with an elevated effective uid.
@@ -107,7 +115,7 @@
  * PTHREAD_CREATE_DETACHED, so they need no explicit join/cleanup.
  */
 
-#define VERSION "0.1.2"
+#define VERSION "0.2.0"
 #define HISTORY_SIZE 10
 #define MAX_DISKS 8
 #define MAX_NET_IF 4
@@ -115,11 +123,14 @@
 #define NVIDIA_SMI_PATH "/usr/local/bin/nvidia-smi"
 
 static int g_cpuctl_fd = -1;   /* /dev/cpuctl0, open for process lifetime */
-static int g_io_fd = -1;       /* /dev/io, open for process lifetime */
 
 struct gpu_data {
     char model[128];
-    double freq_mhz;
+    double freq_mhz;      /* current/requested frequency (0 = unavailable) */
+    double freq_act_mhz;  /* actual (measured) frequency (0 = unavailable) */
+    double freq_max_mhz;  /* hardware maximum (RP0) frequency (0 = unavailable) */
+    int kms;              /* 1 = a drm-kmod (drmn) driver is attached to this device */
+    int throttled;        /* 1 = hardware reports a throttle reason, 0 = none, -1 = unknown */
     double temp_c;
     double util_pct;      /* GPU core utilization % (-1 = unavailable) */
     long vram_used_mib;   /* VRAM used in MiB (-1 = unavailable) */
@@ -165,9 +176,21 @@ struct mon_data {
     int pkg_count, ports_count, linux_count;
     int user_bin_count;
     int pci_device_count;
+    int pcie_device_count;    /* functions with a PCI Express capability (-1 = unknown) */
+    int pcie_aspm_count;      /* ... of which have ASPM enabled (-1 = unknown) */
 
     double cpu_temp;
+    char cpu_temp_src[8];     /* "core", "msr" or "acpi" */
+    double cpu_tjmax;         /* TCC activation temperature (-1 = unknown) */
+    int cpu_tcc_tripped;      /* coretemp throttle_log: 1/0, -1 = unknown */
+    double tz_temp;           /* hottest ACPI thermal zone (-1 = none) */
+    double tz_psv, tz_hot, tz_crt;   /* that zone's trip points (-1 = unset) */
     char thermal_state[32];
+    char cpufreq_driver[32];  /* dev.cpu.0.freq_driver, e.g. "hwpstate_intel0" */
+    int epp;                  /* energy/performance preference, -1 = n/a */
+    int epp_max;              /* top of its scale: 100 (14.x/15.0) or 255 (main) */
+    int cx_count;             /* C-states in dev.cpu.0.cx_supported (0 = unknown) */
+    int acline;               /* hw.acpi.acline: 1 online, 0 offline, -1 unknown */
     double live_freq_mhz; 
     int freq_trend; 
     char fan_status[32];
@@ -175,11 +198,12 @@ struct mon_data {
     char cx_usage[128];
     int powerd_running;
     int powerdxx_running;
+    pid_t powerd_pid;          /* pid of the one power daemon seen, 0 if none/several */
     char bat_source[32];
     int bat_life;
     char bat_state[32];
     int has_battery;
-    char freq_levels[1024];
+    char freq_levels[4096];
 
     struct gpu_data gpus[MAX_GPUS];
     int gpu_count;
@@ -251,21 +275,113 @@ void handle_sigwinch(int sig) { (void)sig; resize_pending = 1; }
 
 static void handle_exit_signal(int sig) { exit_signo = sig; }   /* async-signal-safe */
 
-void disable_raw_mode() {
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
-    printf("\033[?25h");
+/*
+ * Terminal ownership. The UI runs on the alternate screen (so the user's
+ * scrollback and prompt come back untouched), in raw mode, with the cursor
+ * hidden. Everything that can run inside a signal handler - restoring,
+ * re-entering - uses only write(2) and tcsetattr(3), which POSIX lists as
+ * async-signal-safe; stdio is never touched from a handler.
+ */
+static struct termios g_raw_termios;
+static volatile sig_atomic_t g_term_ready = 0;     /* orig_termios/g_raw_termios are valid */
+static volatile sig_atomic_t g_term_active = 0;    /* the UI currently owns the terminal */
+
+static void term_write(const char *str) {
+    size_t n = strlen(str);
+    while (n > 0) {
+        ssize_t w = write(STDOUT_FILENO, str, n);
+        if (w < 0) { if (errno == EINTR) continue; return; }
+        str += w; n -= (size_t)w;
+    }
 }
 
+static void term_restore(void) {          /* async-signal-safe; idempotent */
+    if (!g_term_active) return;
+    g_term_active = 0;
+    term_write("\033[0m\033[?25h\033[?1049l");
+    if (g_term_ready) tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
+}
+
+static void term_enter(void) {            /* async-signal-safe; idempotent */
+    if (g_term_active || !g_term_ready) return;
+    g_term_active = 1;      /* claim ownership first: a signal during entry still restores */
+    tcsetattr(STDIN_FILENO, TCSANOW, &g_raw_termios);
+    term_write("\033[?1049h\033[?25l\033[2J");
+}
+
+static void kill_children(void);          /* defined with popen_safe() */
+
+static void on_exit_cleanup(void) {
+    fflush(stdout);                       /* push any buffered frame out first */
+    kill_children();
+    term_restore();
+}
+
+void disable_raw_mode() { term_restore(); }
+
 void enable_raw_mode() {
-    tcgetattr(STDIN_FILENO, &orig_termios);
-    atexit(disable_raw_mode);
-    struct termios raw = orig_termios;
-    raw.c_lflag &= ~(ECHO | ICANON | ISIG | IEXTEN);
-    raw.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
-    raw.c_cc[VMIN] = 0;
-    raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
-    printf("\033[?25l");
+    if (tcgetattr(STDIN_FILENO, &orig_termios) != 0) return;
+    g_raw_termios = orig_termios;
+    g_raw_termios.c_lflag &= ~(ECHO | ICANON | ISIG | IEXTEN);
+    g_raw_termios.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    g_raw_termios.c_cc[VMIN] = 0;
+    g_raw_termios.c_cc[VTIME] = 0;
+    g_term_ready = 1;
+    atexit(on_exit_cleanup);
+    term_enter();
+}
+
+/* Crash/abort/quit/pipe-closed: put the terminal back, then die the normal way. */
+static void fatal_signal(int sig) {
+    term_restore();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/* SIGTSTP (kill -TSTP, job control from outside): give the terminal back,
+ * stop, and take it again on resume. ISIG is off, so Ctrl+Z is not generated
+ * from the keyboard. */
+static void tstp_signal(int sig) {
+    sigset_t set;
+    (void)sig;
+    term_restore();
+    signal(SIGTSTP, SIG_DFL);
+    sigemptyset(&set);
+    sigaddset(&set, SIGTSTP);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    raise(SIGTSTP);                       /* stops here until SIGCONT */
+    signal(SIGTSTP, tstp_signal);
+    term_enter();
+    resize_pending = 1;
+}
+
+static void cont_signal(int sig) {        /* resumed (also after SIGSTOP, which cannot be caught) */
+    (void)sig;
+    term_enter();
+    resize_pending = 1;
+}
+
+static void install_signal_handlers(void) {
+    struct sigaction sa;
+    static const int fatal[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGQUIT, SIGSYS};
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = fatal_signal;
+    sa.sa_flags = SA_RESETHAND | SA_NODEFER;
+    for (size_t i = 0; i < sizeof(fatal) / sizeof(fatal[0]); i++) sigaction(fatal[i], &sa, NULL);
+
+    sa.sa_flags = 0;                      /* no SA_RESTART: let usleep()/read() return early */
+    sa.sa_handler = handle_exit_signal;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sa.sa_handler = tstp_signal;
+    sigaction(SIGTSTP, &sa, NULL);
+    sa.sa_handler = cont_signal;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGCONT, &sa, NULL);
+    signal(SIGWINCH, handle_sigwinch);
+    signal(SIGPIPE, SIG_IGN);             /* a closed terminal shows up as a write error: see the main loop */
 }
 
 /* Replace terminal-hostile control bytes (incl. ESC) with spaces.
@@ -311,28 +427,125 @@ int direct_cpu_cores() {
 }
 
 /*
- * CPU package temperature in degrees Celsius, or -1.0 if unavailable.
- * Tries an MSR read via /dev/cpuctl0 first, falling back to the ACPI
- * thermal-zone sysctl if the MSR path (or file) isn't available.
+ * sysctl(8) temperature nodes of type "IK" hold deci-Kelvin (acpi_thermal(4),
+ * coretemp(4), amdtemp(4) all use TZ_ZEROC = 2732). ik_node() returns 0 if
+ * the node is missing, else 1 with *celsius in degrees (or -1.0 if the value
+ * is implausible); read_ik_sysctl() folds both "missing" and "implausible"
+ * into -1.0.
  */
-double direct_cpu_temp() {
+static int ik_node(const char *name, double *celsius) {
+    int v;
+    size_t sz = sizeof(v);
+    *celsius = -1.0;
+    if (sysctlbyname(name, &v, &sz, NULL, 0) != 0 || sz != sizeof(v)) return 0;
+    double c = (v - 2732) / 10.0;
+    if (c > 0.0 && c < 200.0) *celsius = c;
+    return 1;                           /* the node exists, even if its value is implausible */
+}
+
+static double read_ik_sysctl(const char *name) {
+    double c;
+    (void)ik_node(name, &c);
+    return c;
+}
+
+/*
+ * CPU temperature in degrees Celsius, or -1.0 if unavailable. Sources, in
+ * order (the first that answers wins, *src names it):
+ *   "core"  dev.cpu.N.temperature, published by coretemp(4) (Intel) and
+ *           amdtemp(4) (AMD); unprivileged; hottest of the first `ncpu`
+ *           CPUs is reported.
+ *   "msr"   IA32_THERM_STATUS via /dev/cpuctl0 (Intel only; needs the
+ *           privileged descriptor opened in main()).
+ *   "acpi"  hottest hw.acpi.thermal.tzN.temperature (see read_thermal_zone()).
+ */
+double direct_cpu_temp(int ncpu, double acpi_temp, char *src, size_t srclen) {
+    char name[48];
+    double hottest = -1.0;
+    if (ncpu > 256) ncpu = 256;
+    for (int i = 0; i < ncpu; i++) {
+        snprintf(name, sizeof(name), "dev.cpu.%d.temperature", i);
+        double t = read_ik_sysctl(name);
+        if (t < 0) continue;              /* a failed core must not hide the others */
+        if (t > hottest) hottest = t;
+    }
+    if (hottest >= 0) { strlcpy(src, "core", srclen); return hottest; }
 #if MONBSD_X86
     if (g_cpuctl_fd >= 0) {
         cpuctl_msr_args_t args;
+        memset(&args, 0, sizeof(args));
         args.msr = 0x1A2; // MSR_TEMPERATURE_TARGET
         int tjmax = 100;
         if (ioctl(g_cpuctl_fd, CPUCTL_RDMSR, &args) == 0) tjmax = (args.data >> 16) & 0xFF;
+        memset(&args, 0, sizeof(args));
         args.msr = 0x19C; // IA32_THERM_STATUS
-        if (ioctl(g_cpuctl_fd, CPUCTL_RDMSR, &args) == 0) {
+        if (ioctl(g_cpuctl_fd, CPUCTL_RDMSR, &args) == 0 && (args.data & (1ULL << 31))) {
+            /* bit 31 = reading valid */
             int temp_offset = (args.data >> 16) & 0x7F;
+            strlcpy(src, "msr", srclen);
             return (double)(tjmax - temp_offset);
         }
     }
 #endif
-    int temp; size_t size = sizeof(temp);
-    if (sysctlbyname("hw.acpi.thermal.tz0.temperature", &temp, &size, NULL, 0) == 0)
-        return (temp - 2732.0) / 10.0;
+    if (acpi_temp >= 0) { strlcpy(src, "acpi", srclen); return acpi_temp; }
+    src[0] = '\0';
     return -1.0;
+}
+
+/*
+ * Reads the hottest ACPI thermal zone (hw.acpi.thermal.tzN, acpi_thermal(4))
+ * and its trip points: _PSV (passive cooling starts), _HOT, _CRT (critical
+ * shutdown). Zones are numbered consecutively from 0. Unset trip points
+ * (the kernel reports them as invalid Kelvin values) come back as -1.0.
+ * Fills the tz_* fields of `d`; tz_temp is -1.0 when no zone exists.
+ */
+static void read_thermal_zone(struct mon_data *d) {
+    char name[64];
+    int best = -1;
+    d->tz_temp = d->tz_psv = d->tz_hot = d->tz_crt = -1.0;
+    for (int z = 0; z < 16; z++) {
+        snprintf(name, sizeof(name), "hw.acpi.thermal.tz%d.temperature", z);
+        double t;
+        if (!ik_node(name, &t)) break;      /* zones are consecutive: no node, no more zones */
+        if (t < 0) continue;                /* implausible reading: skip this zone only */
+        if (t > d->tz_temp) { d->tz_temp = t; best = z; }
+    }
+    if (best < 0) return;
+    snprintf(name, sizeof(name), "hw.acpi.thermal.tz%d._PSV", best);
+    d->tz_psv = read_ik_sysctl(name);
+    snprintf(name, sizeof(name), "hw.acpi.thermal.tz%d._HOT", best);
+    d->tz_hot = read_ik_sysctl(name);
+    snprintf(name, sizeof(name), "hw.acpi.thermal.tz%d._CRT", best);
+    d->tz_crt = read_ik_sysctl(name);
+}
+
+/*
+ * coretemp(4) per-CPU thermal data for CPU 0: TCC activation temperature
+ * (tjmax) and whether the sensor has tripped since last cleared
+ * (throttle_log). Both stay -1 where coretemp(4) is absent (e.g. AMD).
+ */
+static void read_coretemp_info(struct mon_data *d) {
+    int v;
+    size_t sz = sizeof(v);
+    d->cpu_tjmax = read_ik_sysctl("dev.cpu.0.coretemp.tjmax");
+    d->cpu_tcc_tripped = -1;
+    if (sysctlbyname("dev.cpu.0.coretemp.throttle_log", &v, &sz, NULL, 0) == 0 && sz == sizeof(v))
+        d->cpu_tcc_tripped = v != 0;
+}
+
+/*
+ * Thermal state derived from the hottest zone against its own trip points.
+ * (hw.acpi.thermal.tzN.passive_cooling is only the *enable* flag - it is 1
+ * by default - so it says nothing about whether cooling is engaged.)
+ */
+static void derive_thermal_state(struct mon_data *d) {
+    const char *st;
+    if (d->tz_temp < 0) st = "N/A";                 /* no trip points to compare a core reading with */
+    else if (d->tz_crt > 0 && d->tz_temp >= d->tz_crt) st = "Critical";
+    else if (d->tz_hot > 0 && d->tz_temp >= d->tz_hot) st = "Hot";
+    else if (d->tz_psv > 0 && d->tz_temp >= d->tz_psv) st = "Passive cooling";
+    else st = "Normal";
+    strlcpy(d->thermal_state, st, sizeof(d->thermal_state));
 }
 
 /*
@@ -367,49 +580,118 @@ double direct_cpu_live_freq(double fallback_freq, double base_freq) {
     return fallback_freq;
 }
 
-/* Unprivileged, architecture-neutral fallback used below when the direct
- * config-space scan is unavailable. */
+/* Unprivileged fallback used when /dev/pci cannot be queried. */
 static int pciconf_pci_count(void);
 
 /*
- * Counts populated PCI functions by brute-force scanning all 256 buses
- * and 32 devices (plus up to 8 functions on multi-function devices)
- * via raw CF8/CFC config-space I/O through the cached /dev/io
- * descriptor. On non-x86 builds, or when /dev/io could not be opened,
- * it falls back to pciconf_pci_count(); returns -1 if that fails too.
- * This is a deliberately exhaustive scan, but not a hot-path call -
- * gather_data() only invokes it every ~100 ticks.
+ * PCI Express link status of one function, read through PCIOCREAD on the
+ * already-open /dev/pci descriptor. The descriptor must be opened
+ * O_RDWR: pci_ioctl() answers EPERM to PCIOCREAD on a read-only one
+ * (sys/dev/pci/pci_user.c: only PCIOCGETCONF, PCIOCGETBAR and PCIOCLISTVPD
+ * are allowed without FWRITE), and /dev/pci is root:wheel 0644, so only root
+ * can open it that way. Walks the standard
+ * capability list for PCIY_EXPRESS and returns 1 (PCIe function) or 0.
+ * *aspm is set to 1 if either ASPM state (L0s/L1) is enabled in the
+ * Link Control register. Offsets are the ones in <dev/pci/pcireg.h>.
  */
-int direct_pci_count() {
-#if MONBSD_X86
-    if (g_io_fd >= 0) {
-        int count = 0;
-        for (int bus = 0; bus < 256; bus++) {
-            for (int dev = 0; dev < 32; dev++) {
-                uint32_t address = (1 << 31) | (bus << 16) | (dev << 11);
-                outl(0xCF8, address);
-                uint32_t val = inl(0xCFC);
-                if (val != 0xFFFFFFFF && val != 0) {
-                    count++;
-                    outl(0xCF8, address | 0x0C);
-                    uint32_t hdr = inl(0xCFC);
-                    if (hdr & 0x00800000) {
-                        for (int func = 1; func < 8; func++) {
-                            address = (1 << 31) | (bus << 16) | (dev << 11) | (func << 8);
-                            outl(0xCF8, address);
-                            val = inl(0xCFC);
-                            if (val != 0xFFFFFFFF && val != 0) count++;
-                        }
-                    }
-                }
-            }
+static int pci_read_cfg(int fd, const struct pcisel *sel, int reg, int width, uint32_t *out) {
+    struct pci_io pi;
+    memset(&pi, 0, sizeof(pi));
+    pi.pi_sel = *sel;
+    pi.pi_reg = reg;
+    pi.pi_width = width;
+    if (ioctl(fd, PCIOCREAD, &pi) == -1) return -1;
+    *out = pi.pi_data;
+    return 0;
+}
+
+static int pci_pcie_probe(int fd, const struct pci_conf *c, int *aspm) {
+    uint32_t v;
+    *aspm = 0;
+    if (pci_read_cfg(fd, &c->pc_sel, PCIR_STATUS, 2, &v) != 0) return 0;
+    if (!(v & PCIM_STATUS_CAPPRESENT)) return 0;
+    int hdr = c->pc_hdr & PCIM_HDRTYPE;
+    int ptr_reg = (hdr == PCIM_HDRTYPE_CARDBUS) ? PCIR_CAP_PTR_2 : PCIR_CAP_PTR;
+    if (pci_read_cfg(fd, &c->pc_sel, ptr_reg, 1, &v) != 0) return 0;
+    uint32_t ptr = v & 0xfc;
+    for (int guard = 0; ptr >= 0x40 && guard < 48; guard++) {   /* <= 48 caps fit in 256 B */
+        uint32_t idnext;
+        if (pci_read_cfg(fd, &c->pc_sel, (int)ptr + PCICAP_ID, 2, &idnext) != 0) return 0;
+        if ((idnext & 0xff) == PCIY_EXPRESS) {
+            if (pci_read_cfg(fd, &c->pc_sel, (int)ptr + PCIER_LINK_CTL, 2, &v) == 0)
+                *aspm = (v & PCIEM_LINK_CTL_ASPMC) != 0;
+            return 1;
         }
-        return count;
+        ptr = (idnext >> 8) & 0xfc;
     }
-#endif
-    /* Unprivileged, arch-neutral fallback: pciconf(8) enumerates PCI
-     * devices for any user on any FreeBSD architecture. */
-    return pciconf_pci_count();
+    return 0;
+}
+
+/*
+ * Enumerates PCI functions through PCIOCGETCONF on /dev/pci - the kernel's
+ * own view of the device tree, which (unlike a CF8/CFC port scan) covers
+ * every PCI domain, needs no I/O privilege and is not blocked by
+ * securelevel. Also counts PCIe functions and those with ASPM enabled.
+ * Returns the function count, or -1 on failure (caller falls back to
+ * pciconf(8)); *pcie / *aspm receive the PCIe / ASPM-enabled counts.
+ * Restarts (at most 3 times) on PCI_GETCONF_LIST_CHANGED.
+ */
+int pci_scan_fd(int fd, int *pcie, int *aspm) {
+    enum { BATCH = 64 };
+    static struct pci_conf conf[BATCH];   /* only ever used from the main thread */
+    struct pci_conf_io pc;
+    int total = 0, n_pcie = 0, n_aspm = 0, restarts = 0;
+    memset(&pc, 0, sizeof(pc));
+    pc.match_buf_len = sizeof(conf);
+    pc.matches = conf;
+    for (;;) {
+        memset(conf, 0, sizeof(conf));
+        if (ioctl(fd, PCIOCGETCONF, &pc) == -1 || pc.status == PCI_GETCONF_ERROR)
+            return -1;
+        if (pc.status == PCI_GETCONF_LIST_CHANGED) {
+            /* Device list changed under us: start over. (An explicit loop,
+             * not do/while+continue: continue would jump to the loop
+             * condition, which is false for this status, and end the scan.) */
+            if (++restarts > 3) return -1;
+            total = n_pcie = n_aspm = 0;
+            pc.offset = 0;
+            continue;
+        }
+        for (u_int i = 0; i < pc.num_matches && i < BATCH; i++) {
+            int a = 0;
+            total++;
+            if (pci_pcie_probe(fd, &conf[i], &a)) { n_pcie++; n_aspm += a; }
+        }
+        if (pc.status != PCI_GETCONF_MORE_DEVS) break;
+    }
+    *pcie = n_pcie;
+    *aspm = n_aspm;
+    return total;
+}
+
+/*
+ * Descriptor opened O_RDWR at startup while still root (see main()); -1 when
+ * that was not possible (not setuid/root, or securelevel > 0 refuses a write
+ * open). Like the cpuctl descriptor it is credential-checked at open time and
+ * stays usable after the privilege drop.
+ */
+static int g_pci_rw_fd = -1;
+
+/*
+ * With the read-write descriptor: device count plus PCIe/ASPM counts. Without
+ * it: a read-only open still enumerates (PCIOCGETCONF is allowed), but the
+ * PCIe detail needs PCIOCREAD, so it is reported unknown (-1) - never as a
+ * misleading 0.
+ */
+int pci_scan(int *pcie, int *aspm) {
+    if (g_pci_rw_fd >= 0) return pci_scan_fd(g_pci_rw_fd, pcie, aspm);
+    int fd = open("/dev/pci", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int dummy_pcie, dummy_aspm;
+    int n = pci_scan_fd(fd, &dummy_pcie, &dummy_aspm);
+    close(fd);
+    *pcie = *aspm = -1;
+    return n;
 }
 
 /* ==================== Privilege-dropping helper functions ==================== */
@@ -511,9 +793,42 @@ static int count_dir_executables(const char *path) {
  * pclose_safe() to reap the child and avoid a zombie process. Returns
  * NULL on failure with no fd/resource left open.
  */
+/*
+ * Children started by popen_safe() are remembered so that quitting can stop
+ * them instead of leaving pkg/nvidia-smi/pciconf running. Slots are claimed
+ * and released with atomic operations (threads start children too); a pid is
+ * released *before* it is reaped so a recycled pid is never signalled.
+ */
+#define MAX_CHILDREN 16
+static pid_t g_children[MAX_CHILDREN];
+
+static void child_register(pid_t pid) {
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+        pid_t expect = 0;
+        if (__atomic_compare_exchange_n(&g_children[i], &expect, pid, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    }
+}
+
+static void child_release(pid_t pid) {
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+        pid_t expect = pid;
+        if (__atomic_compare_exchange_n(&g_children[i], &expect, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    }
+}
+
+static void kill_children(void) {
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+        pid_t pid = __atomic_load_n(&g_children[i], __ATOMIC_ACQUIRE);
+        if (pid > 0) kill(pid, SIGTERM);
+    }
+}
+
 static FILE *popen_safe(const char *path, char *const argv[], pid_t *pid_out) {
     int pipe_fds[2];
-    if (pipe(pipe_fds) == -1) return NULL;
+    /* O_CLOEXEC: another thread's child must not inherit this pipe, or the
+     * reader would not see EOF until that unrelated child exits. dup2() onto
+     * stdout in the child clears the flag on the one descriptor that must stay. */
+    if (pipe2(pipe_fds, O_CLOEXEC) == -1) return NULL;
     pid_t pid = fork();
     if (pid == -1) { close(pipe_fds[0]); close(pipe_fds[1]); return NULL; }
     if (pid == 0) {
@@ -530,10 +845,13 @@ static FILE *popen_safe(const char *path, char *const argv[], pid_t *pid_out) {
         _exit(1);
     }
     close(pipe_fds[1]);
+    child_register(pid);
     *pid_out = pid;
     FILE *fp = fdopen(pipe_fds[0], "r");
     if (fp == NULL) {
         close(pipe_fds[0]);
+        kill(pid, SIGTERM);
+        child_release(pid);
         (void)waitpid(pid, NULL, 0);
     }
     return fp;
@@ -542,6 +860,7 @@ static FILE *popen_safe(const char *path, char *const argv[], pid_t *pid_out) {
 /* Closes a popen_safe() pipe and reaps its child, preventing zombies. */
 static int pclose_safe(FILE *fp, pid_t pid) {
     fclose(fp);
+    child_release(pid);
     int status;
     if (waitpid(pid, &status, 0) == -1) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -549,7 +868,7 @@ static int pclose_safe(FILE *fp, pid_t pid) {
 
 /* Count PCI devices via pciconf(8): one output line per enumerated
  * device/function. Unprivileged and architecture-neutral; used when the
- * direct /dev/io port scan is unavailable. Returns -1 on failure. */
+ * /dev/pci query is unavailable. Returns -1 on failure. */
 static int pciconf_pci_count(void) {
     pid_t p_pid;
     char *pciconf_argv[] = {"pciconf", "-l", NULL};
@@ -680,6 +999,577 @@ static void *update_nvidia_thread(void *arg) {
     return NULL;
 }
 
+/*
+ * Classifies a process's ki_comm: 1 = base-system powerd(8), 2 = powerd++
+ * (sysutils/powerdxx installs the binary as powerd++ and symlinks powerdxx
+ * to it; ki_comm holds whichever name it was exec'd as), 0 = neither.
+ * Exact matches only, so e.g. upowerd or powerdns never count.
+ */
+static int power_daemon_kind(const char *comm) {
+    if (strcmp(comm, "powerd") == 0) return 1;
+    if (strcmp(comm, "powerd++") == 0 || strcmp(comm, "powerdxx") == 0) return 2;
+    return 0;
+}
+
+/*
+ * cpufreq(4) control-plane state: which driver owns dev.cpu.0.freq and, for
+ * drivers that publish one, the energy/performance preference. EPP exists
+ * for hwpstate_intel (Intel HWP) and for hwpstate_amd only when CPPC is in
+ * use; under AMD's Cool'n'Quiet P-state mode the node is absent and d->epp
+ * stays -1. Also counts the supported C-states.
+ */
+/*
+ * The kernel states the scale of an "epp" node in its description: FreeBSD
+ * 14.x/15.0 hwpstate_intel says "(range from 0, most performant, through 100,
+ * most efficient)" and takes percentages; main says "through 255" and takes the
+ * raw register value; hwpstate_amd (main only) says "to 255". The description
+ * is read through sysctl.oiddescr (CTL_SYSCTL/CTL_SYSCTL_OIDDESCR, the same
+ * path sysctl -d uses). Returns the upper bound, or -1 if it cannot be read.
+ */
+static int epp_range_max(const char *node) {
+    int mib[CTL_MAXNAME + 2], name[CTL_MAXNAME];
+    size_t nlen = CTL_MAXNAME, dsz;
+    char descr[256];
+    const char *p;
+
+    if (sysctlnametomib(node, name, &nlen) != 0 || nlen == 0 || nlen > CTL_MAXNAME) return -1;
+    mib[0] = CTL_SYSCTL;
+    mib[1] = CTL_SYSCTL_OIDDESCR;
+    memcpy(mib + 2, name, nlen * sizeof(int));
+    dsz = sizeof(descr) - 1;
+    memset(descr, 0, sizeof(descr));
+    if (sysctl(mib, (u_int)(nlen + 2), descr, &dsz, NULL, 0) != 0) return -1;
+    descr[sizeof(descr) - 1] = '\0';
+    p = strstr(descr, "through ");
+    if (p != NULL) p += 8;
+    else if ((p = strstr(descr, " to ")) != NULL) p += 4;
+    else return -1;
+    if (*p < '0' || *p > '9') return -1;
+    long v = strtol(p, NULL, 10);
+    return (v == 100 || v == 255) ? (int)v : -1;
+}
+
+static void read_cpufreq_policy(struct mon_data *d) {
+    size_t size = sizeof(d->cpufreq_driver);
+    if (sysctlbyname("dev.cpu.0.freq_driver", d->cpufreq_driver, &size, NULL, 0) != 0)
+        strlcpy(d->cpufreq_driver, "N/A", sizeof(d->cpufreq_driver));
+    sanitize_str(d->cpufreq_driver);
+    d->epp = -1;
+    const char *epp_node = NULL;
+    if (strncmp(d->cpufreq_driver, "hwpstate_intel", 14) == 0) epp_node = "dev.hwpstate_intel.0.epp";
+    else if (strncmp(d->cpufreq_driver, "hwpstate_amd", 12) == 0) epp_node = "dev.hwpstate_amd.0.epp";
+    if (epp_node != NULL) {
+        int e; size_t esz = sizeof(e);
+        if (sysctlbyname(epp_node, &e, &esz, NULL, 0) == 0 && esz == sizeof(e) && e >= 0 && e <= 255) {
+            d->epp = e;
+            d->epp_max = epp_range_max(epp_node);
+            if (d->epp_max < 0) d->epp_max = e > 100 ? 255 : 100;   /* unreadable: infer from the value */
+        }
+    }
+    char cx[64]; size_t csz = sizeof(cx);
+    d->cx_count = 0;
+    memset(cx, 0, sizeof(cx));
+    if (sysctlbyname("dev.cpu.0.cx_supported", cx, &csz, NULL, 0) == 0) {
+        cx[sizeof(cx) - 1] = '\0';
+        /* "C1/1/1 C2/2/127 ..." - one entry per state */
+        for (const char *q = cx; *q; q++)
+            if (*q == 'C' && (q == cx || q[-1] == ' ')) d->cx_count++;
+    }
+}
+
+/* ============================ Control (monbsd-ctl) ============================ */
+/*
+ * monbsd never writes sysctls itself (it has dropped privilege for good).
+ * Policy changes are delegated to the setuid helper monbsd-ctl, which
+ * validates everything and logs to syslog; see docs/CONTROL-DESIGN.md.
+ */
+#ifndef MONBSD_CTL_PATH
+#define MONBSD_CTL_PATH "/usr/local/libexec/monbsd-ctl"
+#endif
+static int g_pd_rescan = 0;                /* force the power-daemon scan on the next tick */
+static char g_ctl_msg[96];
+static unsigned int g_ctl_msg_until = 0;   /* tick_count at which the message expires */
+
+/*
+ * Draws `msg` on the bottom line immediately. Used before a helper call that
+ * can block for seconds (powerd restart), when the main loop cannot redraw.
+ * g_ctl_flashes counts calls so tests can check it without a terminal.
+ */
+static int g_ctl_flashes = 0;
+static void ctl_flash(const char *msg) {
+    g_ctl_flashes++;
+    if (!isatty(STDOUT_FILENO)) return;
+    char clean[96];
+    strlcpy(clean, msg, sizeof(clean));
+    sanitize_str(clean);
+    printf("\033[%d;1H\033[2K\033[7m %s \033[0m", term_height, clean);
+    fflush(stdout);
+}
+
+static void ctl_say(const char *msg) {
+    strlcpy(g_ctl_msg, msg, sizeof(g_ctl_msg));
+    sanitize_str(g_ctl_msg);
+    g_ctl_msg_until = tick_count + 40;     /* ~4 s */
+}
+
+/*
+ * Runs `monbsd-ctl verb arg` and returns its exit status, or -1 if it could
+ * not be run or timed out. Unlike popen_safe() the child must keep its
+ * setuid-root effective uid, so credentials are NOT dropped here; the
+ * environment was already cleared in main(). stdin/stdout/stderr go to
+ * /dev/null so the raw-mode terminal is never written to. A hung helper is
+ * killed after ~3 s (allowed: its real uid is ours).
+ */
+static int run_ctl_t(const char *verb, const char *arg, int tenths) {
+    pid_t pid = fork();
+    if (pid == -1) return -1;
+    if (pid == 0) {
+        int nul = open("/dev/null", O_RDWR);
+        if (nul != -1) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); if (nul > 2) close(nul); }
+        char *argv[] = {"monbsd-ctl", (char *)verb, (char *)arg, NULL};
+        execv(MONBSD_CTL_PATH, argv);
+        _exit(127);
+    }
+    int status = 0;
+    for (int i = 0; i < tenths; i++) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (w == -1 && errno != EINTR) return -1;
+        usleep(100000);
+    }
+    kill(pid, SIGKILL);
+    (void)waitpid(pid, &status, 0);
+    return -1;
+}
+
+static int run_ctl(const char *verb, const char *arg) { return run_ctl_t(verb, arg, 30); }
+
+static void ctl_report(const char *what, int rc) {
+    char m[96];
+    const char *why;
+    switch (rc) {
+    case 0:   snprintf(m, sizeof(m), "%s: applied", what); ctl_say(m); return;
+    case 64:  why = "rejected as invalid"; break;
+    case 69:  why = "not available on this system"; break;
+    case 75:  why = "kernel refused or helper busy (see syslog)"; break;
+    case 77:  why = "not permitted (need group wheel)"; break;
+    case 71:  why = "FAILED: no power daemon running, start it manually"; break;
+    case 78:  why = "refused (power daemon running/several/on a terminal)"; break;
+    case 127: why = "monbsd-ctl not installed (sudo make install)"; break;
+    default:  why = "helper failed or timed out"; break;
+    }
+    snprintf(m, sizeof(m), "%s: %s", what, why);
+    ctl_say(m);
+}
+
+/* 'e': step EPP through four presets (0, 1/4, 1/2 and all of the way to
+ * efficiency) expressed in the kernel's own scale: 0/25/50/100 or 0/64/128/255. */
+static void ctl_cycle_epp(struct mon_data *d) {
+    if (d->epp < 0) { ctl_say("EPP: not available (needs HWP or AMD CPPC)"); return; }
+    int mx = d->epp_max > 0 ? d->epp_max : 255;
+    int presets[4], next;
+    for (int k = 0; k < 4; k++) presets[k] = (mx * (k == 3 ? 4 : k) + 2) / 4;   /* 0, 1/4, 1/2, all */
+    next = presets[0];
+    for (int k = 0; k < 4; k++)
+        if (presets[k] > d->epp) { next = presets[k]; break; }
+    char arg[16], what[40];
+    snprintf(arg, sizeof(arg), "%d", next);
+    snprintf(what, sizeof(what), "EPP %d", next);
+    ctl_report(what, run_ctl("epp", arg));
+    read_cpufreq_policy(d);
+}
+
+/* 'x': step the deepest allowed C-state C1 -> ... -> Cn -> C1. */
+static void ctl_cycle_cx(struct mon_data *d) {
+    if (d->cx_count < 1) { ctl_say("Cx: no C-state information"); return; }
+    int cur = (d->cx_lowest[0] == 'C' && d->cx_lowest[1] >= '1' && d->cx_lowest[1] <= '9')
+        ? d->cx_lowest[1] - '0' : d->cx_count;     /* "Cmax"/unknown counts as deepest */
+    int next = cur + 1 > d->cx_count ? 1 : cur + 1;
+    char arg[16], what[40];
+    snprintf(arg, sizeof(arg), "C%d", next);
+    snprintf(what, sizeof(what), "Cx limit %s", arg);
+    ctl_report(what, run_ctl("cx", arg));
+}
+
+/*
+ * 'p': cycle the power daemon's AC/battery mode. powerd(8) and powerd++ read
+ * the mode only from their command line, so the helper restarts the daemon
+ * (which can take several seconds; the helper bounds itself at ~10 s, so
+ * allow 14 s before giving up on it). A busy line is drawn first and keys
+ * typed during the wait are discarded afterwards. The current AC mode is read from the
+ * daemon's own arguments (kern.proc.args, readable unprivileged): the last
+ * "-a X" / "-aX" / "--ac X" / "--ac=X" wins; with none given both daemons
+ * default to hiadaptive on AC.
+ */
+static const char *const pd_modes[] = {"adaptive", "hiadaptive", "max", "min"};
+
+static int pd_mode_index(const char *m) {
+    static const char *const alias[][2] = {
+        {"adaptive", "adp"}, {"hiadaptive", "hadp"}, {"maximum", "max"}, {"minimum", "min"}};
+    for (int i = 0; i < 4; i++)
+        if (strcmp(m, pd_modes[i]) == 0 || strcmp(m, alias[i][0]) == 0 || strcmp(m, alias[i][1]) == 0) return i;
+    return -1;
+}
+
+/* AC mode index from a NUL-separated argv text (len bytes, buf[len] == 0). */
+static int pd_ac_mode_from_args(const char *buf, size_t len) {
+    int cur = 1, want = 0;                      /* default: hiadaptive */
+    for (const char *p = buf; p < buf + len; p += strlen(p) + 1) {
+        const char *val = NULL;
+        if (want) { val = p; want = 0; }
+        else if (strcmp(p, "-a") == 0 || strcmp(p, "--ac") == 0) { want = 1; continue; }
+        else if (strncmp(p, "--ac=", 5) == 0) val = p + 5;
+        else if (strncmp(p, "-a", 2) == 0 && p[2] != '\0') val = p + 2;
+        if (val != NULL) { int i = pd_mode_index(val); if (i >= 0) cur = i; }
+    }
+    return cur;
+}
+
+static int powerd_ac_mode(pid_t pid) {
+    char buf[4096];
+    size_t len = sizeof(buf) - 1;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ARGS, (int)pid};
+    if (pid <= 0 || sysctl(mib, 4, buf, &len, NULL, 0) != 0) return -1;
+    buf[len] = '\0';
+    return pd_ac_mode_from_args(buf, len);
+}
+
+static void ctl_cycle_powerd(struct mon_data *d) {
+    if (d->powerd_pid <= 0) {
+        ctl_say(d->powerd_running && d->powerdxx_running ? "powerd: both daemons running, stop one"
+                                                         : "powerd: no power daemon running");
+        return;
+    }
+    int cur = powerd_ac_mode(d->powerd_pid);
+    /* Argv unreadable (e.g. security.bsd.see_other_uids=0): do not guess the
+     * current mode, say so and start the cycle at its first entry. */
+    const char *next = pd_modes[cur < 0 ? 0 : (cur + 1) % 4];
+    char what[64];
+    snprintf(what, sizeof(what), cur < 0 ? "powerd mode %s (was unknown)" : "powerd mode %s", next);
+    char busy[96];
+    snprintf(busy, sizeof(busy), "powerd: restarting in mode %s - up to 14 s, please wait...", next);
+    ctl_flash(busy);
+    int rc = run_ctl_t("powerd", next, 140);
+    tcflush(STDIN_FILENO, TCIFLUSH);   /* drop keys typed while the screen was frozen */
+    ctl_report(what, rc);
+    /* The daemon has a new pid now (or none): rescan on the next tick so the
+     * following press reads the live process, not the dead one. */
+    d->powerd_pid = 0;
+    g_pd_rescan = 1;
+}
+
+/*
+ * 'f': pin all CPUs to the next lower listed frequency (wrapping to the
+ * highest). Only meaningful for drivers that publish dev.cpu.0.freq_levels
+ * (hwpstate_intel and AMD CPPC publish "0"/nothing) and only without a
+ * running power daemon, which would undo the pin: both checks are repeated
+ * authoritatively inside monbsd-ctl. The kernel lists levels highest first.
+ */
+static int parse_freq_levels(const char *s, int *out, int max) {
+    int n = 0;
+    while (*s != '\0' && n < max) {
+        char *end;
+        long f = strtol(s, &end, 10);
+        if (end == s || *end != '/' || f <= 0 || f > 100000) break;
+        out[n++] = (int)f;
+        s = strchr(end, ' ');
+        if (s == NULL) break;
+        while (*s == ' ') s++;
+    }
+    return n;
+}
+
+static void ctl_cycle_freq(struct mon_data *d) {
+    int lv[64], n = parse_freq_levels(d->freq_levels, lv, 64);
+    if (n < 1) { ctl_say("Freq: no settable levels (hardware-managed)"); return; }
+    if (d->powerd_running || d->powerdxx_running) { ctl_say("Freq: stop powerd/powerd++ first"); return; }
+    /* The cached reading is up to a second old: a quick second press would
+     * otherwise pick the level it just applied. Re-read it first. */
+    int live = 0;
+    size_t lsz = sizeof(live);
+    if (sysctlbyname("dev.cpu.0.freq", &live, &lsz, NULL, 0) == 0 && live > 0)
+        d->cpu_freq_ghz = live / 1000.0;
+    if (d->cpu_freq_ghz <= 0.0) { ctl_say("Freq: current frequency unavailable"); return; }
+    int cur = (int)(d->cpu_freq_ghz * 1000.0 + 0.5), best = 0;
+    for (int i = 1; i < n; i++)
+        if (abs(lv[i] - cur) < abs(lv[best] - cur)) best = i;
+    int next = lv[(best + 1) % n];
+    char arg[16], what[40];
+    snprintf(arg, sizeof(arg), "%d", next);
+    snprintf(what, sizeof(what), "Freq %d MHz", next);
+    ctl_report(what, run_ctl("freq", arg));
+}
+
+/* ============================ Keyboard, footer ============================ */
+/*
+ * Input is read in batches and fed through a tiny state machine that swallows
+ * escape sequences whole: arrow/Home/End/function keys arrive as ESC [ ... or
+ * ESC O x, and their final byte must never be mistaken for a command (End is
+ * ESC [ F, F1 is ESC O P, F2 is ESC O Q). Commands are lowercase only;
+ * 'Q' and Ctrl+C also quit.
+ */
+static int g_key_state = 0;      /* 0 normal, 1 after ESC, 2 inside CSI, 3 after ESC O */
+
+static void key_reset(void) { g_key_state = 0; }
+
+/* Returns a command byte ('e','x','p','f','q','Q',3) or 0 for anything else. */
+static int key_feed(unsigned char c) {
+    if (c == 3) { g_key_state = 0; return 3; }     /* Ctrl+C always quits, even mid-sequence */
+    switch (g_key_state) {
+    case 0:
+        if (c == 0x1b) { g_key_state = 1; return 0; }
+        if (c == 3 || c == 'Q' || c == 'q' || c == 'e' || c == 'x' || c == 'p' || c == 'f') return c;
+        return 0;
+    case 1:
+        g_key_state = (c == '[') ? 2 : (c == 'O') ? 3 : 0;   /* ESC <other> = Alt+key: dropped */
+        return 0;
+    case 2:
+        if (c >= 0x40 && c <= 0x7e) g_key_state = 0;          /* final byte of the sequence */
+        return 0;
+    default:
+        g_key_state = 0;                                      /* ESC O <x> */
+        return 0;
+    }
+}
+
+/*
+ * Actions that interrupt power management ('p' restarts the daemon, 'f' pins
+ * the clock) need a second press of the same key within ~3 s; any other
+ * command cancels. The prompt shows on the status line.
+ */
+static int g_confirm_key = 0;
+static long long g_confirm_deadline_ms = 0;      /* CLOCK_MONOTONIC: a suspend must expire it */
+
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int ctl_confirm(int key, const char *prompt) {
+    if (g_confirm_key == key && mono_ms() <= g_confirm_deadline_ms) { g_confirm_key = 0; return 1; }
+    g_confirm_key = key;
+    g_confirm_deadline_ms = mono_ms() + 3000;
+    ctl_say(prompt);
+    return 0;
+}
+
+static void handle_command(struct mon_data *d, int c) {
+    if (c != 'p' && c != 'f') g_confirm_key = 0;
+    switch (c) {
+    case 'e': ctl_cycle_epp(d); break;
+    case 'x': ctl_cycle_cx(d); break;
+    case 'p':
+        if (ctl_confirm('p', "p: restart powerd in the next mode - press p again within 3 s to confirm"))
+            ctl_cycle_powerd(d);
+        break;
+    case 'f':
+        if (ctl_confirm('f', "f: pin CPUs to the next lower frequency - press f again within 3 s to confirm"))
+            ctl_cycle_freq(d);
+        break;
+    default: break;
+    }
+}
+
+/* Minimum size the three-column layout is laid out for. */
+#define MIN_W 80
+#define MIN_H 24
+
+/* Status line: the current message if there is one, else the key hint,
+ * padded/truncated to width-1 so it can never wrap (a wrap on the last row
+ * scrolls the whole screen). */
+static void build_footer(char *out, size_t outsz, int width) {
+    char line[256];
+    if (g_ctl_msg_until > tick_count && g_ctl_msg[0])
+        snprintf(line, sizeof(line), " %s", g_ctl_msg);
+    else
+        snprintf(line, sizeof(line), " q quit | e EPP | x Cx | f freq | p powerd | %s", VERSION);
+    int w = width - 1;
+    if (w < 0) w = 0;
+    if ((size_t)w >= outsz) w = (int)outsz - 1;
+    snprintf(out, outsz, "%-*.*s", w, w, line);
+}
+
+static void draw_too_small(void) {
+    char m[96];
+    int w = term_width - 1;
+    if (w < 1) return;
+    snprintf(m, sizeof(m), "Terminal too small: %dx%d (need %dx%d)", term_width, term_height, MIN_W, MIN_H);
+    move_cursor(1, 1);
+    printf("%-*.*s", w, w, m);
+}
+
+/* ============================ GPU helpers ============================ */
+/*
+ * drm-kmod (i915kms/amdgpu) runs on linuxkpi, which publishes Linux sysfs
+ * attributes as *string* sysctls rooted at "sys": /sys/class/drm/card0/x is
+ * sysctl sys.class.drm.card0.x (linux_compat.c linux_compat_init(),
+ * sysfs.h sysfs_create_file()). Reads a decimal attribute; -1 on failure.
+ */
+static long read_lkpi_long(const char *name) {
+    char buf[32];
+    size_t sz = sizeof(buf) - 1;
+    memset(buf, 0, sizeof(buf));
+    if (sysctlbyname(name, buf, &sz, NULL, 0) != 0) return -1;
+    char *end;
+    errno = 0;
+    long v = strtol(buf, &end, 10);
+    if (end == buf || errno != 0 || v < 0) return -1;
+    return v;
+}
+
+/*
+ * Maps a vgapciN device to its drmN unit: the drm-kmod driver attaches to
+ * the PCI device as newbus driver "drmn" (linux_pci.c), so
+ * dev.drmn.N.%parent reads "vgapciN". Returns N, or -1 if no KMS driver has
+ * attached to that PCI device.
+ */
+static int find_drm_unit(int pci_unit) {
+    char name[48], parent[32], want[32];
+    if (pci_unit < 0) return -1;
+    snprintf(want, sizeof(want), "vgapci%d", pci_unit);
+    for (int n = 0; n < 8; n++) {
+        size_t sz = sizeof(parent);
+        snprintf(name, sizeof(name), "dev.drmn.%d.%%parent", n);
+        if (sysctlbyname(name, parent, &sz, NULL, 0) == 0 && strcmp(parent, want) == 0)
+            return n;
+    }
+    return -1;
+}
+
+/*
+ * Intel i915 frequency/throttle telemetry from the legacy per-card sysfs
+ * attributes (i915 gt/intel_gt_sysfs_pm.c): gt_cur_freq_mhz (requested),
+ * gt_act_freq_mhz (actual), gt_RP0_freq_mhz (hardware maximum) and
+ * gt/gt0/throttle_reason_status. The DRM minor number (cardN) normally
+ * equals the drmn unit; if cardN does not answer, the first card that does
+ * is used. Unavailable values stay 0 / -1.
+ */
+static void read_intel_gpu(struct gpu_data *g, int drm_unit) {
+    char name[96];
+    long cur = -1;
+    int card = drm_unit;
+    if (card < 0) return;
+    /* Only this GPU's own node: another card answering would put its
+     * numbers on this row. An unreadable node leaves the values unknown. */
+    snprintf(name, sizeof(name), "sys.class.drm.card%d.gt_cur_freq_mhz", card);
+    cur = read_lkpi_long(name);
+    if (cur < 0) return;
+    g->freq_mhz = (double)cur;
+    snprintf(name, sizeof(name), "sys.class.drm.card%d.gt_act_freq_mhz", card);
+    long v = read_lkpi_long(name);
+    if (v >= 0) g->freq_act_mhz = (double)v;
+    snprintf(name, sizeof(name), "sys.class.drm.card%d.gt_RP0_freq_mhz", card);
+    v = read_lkpi_long(name);
+    if (v >= 0) g->freq_max_mhz = (double)v;
+    snprintf(name, sizeof(name), "sys.class.drm.card%d.gt.gt0.throttle_reason_status", card);
+    v = read_lkpi_long(name);
+    if (v >= 0) g->throttled = v != 0;
+}
+
+/* ============================== Battery ============================== */
+/*
+ * Source: sys/dev/acpica/acpi_battery.c and acpiio.h (FreeBSD main).
+ *  - hw.acpi.battery.{state,life} are int nodes whose handler calls
+ *    acpi_battery_get_battinfo() and *ignores its return value*; the node
+ *    exists once a battery driver attached (acpi_battery_init), so ENOENT
+ *    means "no battery driver", while any other outcome is a sample.
+ *  - acpi_battery_get_battinfo() resets the result to
+ *    state = ACPI_BATT_STAT_NOT_PRESENT, cap = -1 whenever a _BST/_BIX
+ *    call fails or returns invalid values ("If a battery is not installed,
+ *    we sometimes get strange values"), e.g. while the embedded controller
+ *    is busy right after the charger is plugged or unplugged.
+ *  - ACPI_BATT_STAT_NOT_PRESENT is ACPI_BATT_STAT_BST_MASK = 0x7, i.e.
+ *    DISCHARG|CHARGING|CRITICAL all set. It is a value, not a flag: testing
+ *    (state & NOT_PRESENT) is true for any single bit, so a discharging (1),
+ *    charging (2) or critical (4) battery was reported as "No battery".
+ * So: compare the masked state for equality, and treat a NOT_PRESENT sample
+ * or a failed read as transient for BAT_HOLD_CALLS calls (~3 s) after a good
+ * one, showing the last good values meanwhile.
+ */
+#define BAT_HOLD_CALLS 30
+
+static struct {
+    int have_good;                 /* a valid battery sample has been seen */
+    int misses;                    /* consecutive invalid samples since */
+    int life;
+    int state_bits;                /* last good hw.acpi.battery.state */
+} g_bat;
+
+static void battery_apply(struct mon_data *d, int bits, int life) {
+    d->has_battery = 1;
+    d->bat_life = life;
+    if ((bits & ACPI_BATT_STAT_INVALID) == ACPI_BATT_STAT_INVALID) {
+        strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
+        strlcpy(d->bat_state, "Invalid", sizeof(d->bat_state));
+    } else if (bits & ACPI_BATT_STAT_CRITICAL) {
+        strlcpy(d->bat_source, "Battery", sizeof(d->bat_source));
+        strlcpy(d->bat_state, "Critical", sizeof(d->bat_state));
+    } else if (bits & ACPI_BATT_STAT_DISCHARG) {
+        strlcpy(d->bat_source, "Battery", sizeof(d->bat_source));
+        strlcpy(d->bat_state, "Discharging", sizeof(d->bat_state));
+    } else if (bits & ACPI_BATT_STAT_CHARGING) {
+        strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
+        strlcpy(d->bat_state, "Charging", sizeof(d->bat_state));
+    } else {
+        strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
+        strlcpy(d->bat_state, life >= 100 ? "Full" : "Idle", sizeof(d->bat_state));
+    }
+}
+
+static void battery_absent(struct mon_data *d) {
+    d->has_battery = 0;
+    d->bat_life = -1;
+    strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
+    strlcpy(d->bat_state, "No battery", sizeof(d->bat_state));
+}
+
+static void battery_update(struct mon_data *d) {
+    int bits = 0, life = -1, have_state, have_life, nodes_absent;
+    size_t sz = sizeof(bits);
+
+    have_state = sysctlbyname("hw.acpi.battery.state", &bits, &sz, NULL, 0) == 0;
+    nodes_absent = !have_state && errno == ENOENT;
+    sz = sizeof(life);
+    have_life = sysctlbyname("hw.acpi.battery.life", &life, &sz, NULL, 0) == 0;
+    if (!have_life) { if (errno != ENOENT) nodes_absent = 0; life = -1; }
+    else if (life < 0 || life > 100) life = -1;      /* cap -1 = unknown */
+    if (nodes_absent && have_life) nodes_absent = 0; /* state node alone missing: use life */
+
+    if (nodes_absent) {                  /* really no battery driver: no hold */
+        g_bat.have_good = 0; g_bat.misses = 0;
+        battery_absent(d);
+        return;
+    }
+
+    if (have_state && (bits & ACPI_BATT_STAT_BST_MASK) != ACPI_BATT_STAT_NOT_PRESENT) {
+        /* A real sample. An unknown percentage keeps the last known one. */
+        if (life < 0 && g_bat.have_good) life = g_bat.life;
+        g_bat.have_good = 1; g_bat.misses = 0;
+        g_bat.life = life; g_bat.state_bits = bits;
+        battery_apply(d, bits, life);
+        return;
+    }
+
+    if (!have_state && have_life && life >= 0) {
+        /* Fallback when only the percentage node answers: the AC line says
+         * whether it is charging or being drained. */
+        int ac = d->acline;
+        g_bat.have_good = 1; g_bat.misses = 0; g_bat.life = life;
+        g_bat.state_bits = ac == 1 ? (life >= 100 ? 0 : ACPI_BATT_STAT_CHARGING) : ACPI_BATT_STAT_DISCHARG;
+        battery_apply(d, g_bat.state_bits, life);
+        return;
+    }
+
+    /* NOT_PRESENT sample or failed read: transient until proven otherwise. */
+    if (g_bat.have_good && ++g_bat.misses <= BAT_HOLD_CALLS) {
+        battery_apply(d, g_bat.state_bits, g_bat.life);      /* keep the last good values */
+        return;
+    }
+    g_bat.have_good = 0;
+    battery_absent(d);
+}
+
 /* ============================ Data gathering ============================ */
 /*
  * Refreshes every field of `d` for one render tick. Cheap sysctl(3)
@@ -727,20 +1617,26 @@ void gather_data(struct mon_data *d) {
     strlcpy(d->cpu_model, cpu_brand, sizeof(d->cpu_model));
     sanitize_str(d->cpu_model);
 
-    int freq; size = sizeof(freq);
-    if (sysctlbyname("dev.cpu.0.freq", &freq, &size, NULL, 0) == 0) {
-        if (tick_count % 5 == 0) {
+    /*
+     * dev.cpu.0.freq is CTLFLAG_NEEDGIANT in kern_cpu.c and, with
+     * hwpstate_intel(4) (Intel HWP), UNCACHED: every read runs
+     * cpu_est_clockrate(), which binds to the CPU and busy-waits ~1 ms with
+     * interrupts disabled. Read it only on the ticks that consume it.
+     */
+    if (tick_count % 5 == 0) {
+        int freq; size = sizeof(freq);
+        if (sysctlbyname("dev.cpu.0.freq", &freq, &size, NULL, 0) == 0) {
             uint64_t tsc_freq = 0; size_t tsc_sz = sizeof(tsc_freq);
             sysctlbyname("machdep.tsc_freq", &tsc_freq, &tsc_sz, NULL, 0);
             double base_mhz = tsc_freq > 0 ? (double)tsc_freq / 1000000.0 : (double)freq;
-            
+
             double new_live = direct_cpu_live_freq((double)freq, base_mhz);
             if (d->live_freq_mhz > 0) d->freq_trend = (new_live > d->live_freq_mhz ? 1 : (new_live < d->live_freq_mhz ? -1 : 0));
             d->live_freq_mhz = new_live;
+            if (tick_count % 10 == 0) d->cpu_freq_ghz = freq / 1000.0;
         }
-        if (tick_count % 10 == 0) d->cpu_freq_ghz = freq / 1000.0;
     }
-    
+
     int ncpu = 0; size = sizeof(ncpu);
     if (sysctlbyname("kern.smp.cpus", &ncpu, &size, NULL, 0) != 0 || ncpu <= 0)
         ncpu = direct_cpu_cores();   /* x86 fallback; returns >= 1 */
@@ -793,14 +1689,24 @@ void gather_data(struct mon_data *d) {
         DIR *dir = opendir("/compat/linux/usr/bin");
         if (dir) { struct dirent *e; while ((e = readdir(dir))) if (e->d_name[0] != '.') d->linux_count++; closedir(dir); }
 
-        static int cached_pci_count = -1;
-        if (cached_pci_count == -1) {
-            int current_count = direct_pci_count();
-            if (current_count >= 0) {
-                cached_pci_count = current_count;
+        /* PCI topology changes only on hot-plug (Thunderbolt/USB4, ExpressCard):
+         * rescan every ~100 soft ticks, keep the last good answer on failure. */
+        static int cached_pci_count = -1, cached_pcie = -1, cached_aspm = -1;
+        static int pci_ticks = 0;
+        if (pci_ticks-- <= 0) {
+            int pcie = -1, aspm = -1;
+            int n = pci_scan(&pcie, &aspm);
+            if (n >= 0) {
+                cached_pci_count = n; cached_pcie = pcie; cached_aspm = aspm;
+            } else {
+                int fb = pciconf_pci_count();   /* count only: no PCIe detail */
+                if (fb >= 0) { cached_pci_count = fb; cached_pcie = cached_aspm = -1; }
             }
+            pci_ticks = 100;
         }
         d->pci_device_count = cached_pci_count;
+        d->pcie_device_count = cached_pcie;
+        d->pcie_aspm_count = cached_aspm;
 
         static int cached_user_bin_count = -1;
         if (cached_user_bin_count == -1 || tick_count % 100 == 0) {
@@ -822,12 +1728,16 @@ void gather_data(struct mon_data *d) {
     d->pkg_count = __atomic_load_n(&g_pkg_count, __ATOMIC_RELAXED);
     d->ports_count = __atomic_load_n(&g_ports_count, __ATOMIC_RELAXED);
 
-    d->cpu_temp = direct_cpu_temp();
-    
-    int itmp; size = sizeof(itmp);
-    if (sysctlbyname("hw.acpi.thermal.tz0.passive_cooling", &itmp, &size, NULL, 0) == 0) strlcpy(d->thermal_state, itmp > 0 ? "Passive" : "Active", sizeof(d->thermal_state));
-    else strlcpy(d->thermal_state, "Normal", sizeof(d->thermal_state));
+    static int thermal_ticks = 0;
+    if (thermal_ticks-- <= 0) {
+        thermal_ticks = 4;   /* every 5th tick (~500 ms) */
+        read_thermal_zone(d);
+        d->cpu_temp = direct_cpu_temp(d->cpu_threads, d->tz_temp, d->cpu_temp_src, sizeof(d->cpu_temp_src));
+        read_coretemp_info(d);
+        derive_thermal_state(d);
+    }
 
+    int itmp; size = sizeof(itmp);
     if (sysctlbyname("dev.acpi_ibm.0.fan_speed", &itmp, &size, NULL, 0) != 0)
         if (sysctlbyname("dev.aibs.0.fan0.speed", &itmp, &size, NULL, 0) != 0) itmp = -1;
     if (itmp >= 0) snprintf(d->fan_status, sizeof(d->fan_status), "%d RPM", itmp);
@@ -842,12 +1752,14 @@ void gather_data(struct mon_data *d) {
 
     static int cached_powerd = 0;
     static int cached_powerdxx = 0;
+    static pid_t cached_pdpid = 0;
 
-    if (tick_count % 20 == 0) {
+    if (tick_count % 20 == 0 || g_pd_rescan) {
+        g_pd_rescan = 0;
         /* Name-exact process scan via the kern.proc sysctl: unprivileged
          * under the default security.bsd.see_other_uids=1, immune to pidfile
-         * permissions and PID recycling, and matches only "powerd"/"powerdxx"
-         * exactly. */
+         * permissions and PID recycling, and matches only "powerd",
+         * "powerd++" and "powerdxx" exactly. */
         int mib[3];
         size_t len;
         struct kinfo_proc *kp;
@@ -863,14 +1775,18 @@ void gather_data(struct mon_data *d) {
                 if (sysctl(mib, 3, kp, &len, NULL, 0) == 0) {
                     int found_powerd = 0;
                     int found_powerdxx = 0;
+                    int nfound = 0;
+                    pid_t fpid = 0;
                     int nproc = len / sizeof(struct kinfo_proc);
                     for (int i = 0; i < nproc; i++) {
-                        if (strcmp(kp[i].ki_comm, "powerd") == 0) found_powerd = 1;
-                        else if (strcmp(kp[i].ki_comm, "powerdxx") == 0) found_powerdxx = 1;
-                        if (found_powerd && found_powerdxx) break;
+                        int kind = power_daemon_kind(kp[i].ki_comm);
+                        if (kind == 1) found_powerd = 1;
+                        else if (kind == 2) found_powerdxx = 1;
+                        if (kind != 0) { nfound++; fpid = kp[i].ki_pid; }
                     }
                     cached_powerd = found_powerd;
                     cached_powerdxx = found_powerdxx;
+                    cached_pdpid = nfound == 1 ? fpid : 0;
                 }
                 free(kp);
             }
@@ -879,54 +1795,39 @@ void gather_data(struct mon_data *d) {
 
     d->powerd_running = cached_powerd;
     d->powerdxx_running = cached_powerdxx;
+    d->powerd_pid = cached_pdpid;
 
+    /* AC line: the same source powerd(8)/powerd++ poll (hw.acpi.acline). */
     size = sizeof(itmp);
-    if (sysctlbyname("hw.acpi.battery.state", &itmp, &size, NULL, 0) == 0) {
-        if (itmp & ACPI_BATT_STAT_NOT_PRESENT) {
-            d->has_battery = 0;
-            d->bat_life = -1;
-            strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
-            strlcpy(d->bat_state, "No battery", sizeof(d->bat_state));
-        } else {
-            d->has_battery = 1;
-            size = sizeof(d->bat_life);
-            if (sysctlbyname("hw.acpi.battery.life", &d->bat_life, &size, NULL, 0) != 0)
-                d->bat_life = -1;
-            if ((itmp & ACPI_BATT_STAT_DISCHARG) && (itmp & ACPI_BATT_STAT_CHARGING)) {
-                strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
-                strlcpy(d->bat_state, "Invalid", sizeof(d->bat_state));
-            } else if (itmp & ACPI_BATT_STAT_CRITICAL) {
-                strlcpy(d->bat_source, "Battery", sizeof(d->bat_source));
-                strlcpy(d->bat_state, "Critical", sizeof(d->bat_state));
-            } else if (itmp & ACPI_BATT_STAT_DISCHARG) {
-                strlcpy(d->bat_source, "Battery", sizeof(d->bat_source));
-                strlcpy(d->bat_state, "Discharging", sizeof(d->bat_state));
-            } else if (itmp & ACPI_BATT_STAT_CHARGING) {
-                strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
-                strlcpy(d->bat_state, "Charging", sizeof(d->bat_state));
-            } else {
-                strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
-                if (d->bat_life >= 100)
-                    strlcpy(d->bat_state, "Full", sizeof(d->bat_state));
-                else
-                    strlcpy(d->bat_state, "Idle", sizeof(d->bat_state));
-            }
-        }
-    } else {
-        d->has_battery = 0;
-        d->bat_life = -1;
-        strlcpy(d->bat_source, "AC Power", sizeof(d->bat_source));
-        strlcpy(d->bat_state, "No battery", sizeof(d->bat_state));
-    }
+    if (sysctlbyname("hw.acpi.acline", &itmp, &size, NULL, 0) == 0) d->acline = itmp != 0;
+    else d->acline = -1;
 
-    size = sizeof(d->freq_levels);
-    if (sysctlbyname("dev.cpu.0.freq_levels", d->freq_levels, &size, NULL, 0) == 0)
-        sanitize_str(d->freq_levels);
+    /* cpufreq(4) control plane: which driver owns dev.cpu.0.freq and, for the
+     * hardware-managed drivers, the energy/performance preference hint.
+     * Changes only on driver (un)load, so poll rarely. */
+    if (tick_count % 50 == 0) read_cpufreq_policy(d);   /* changes only on driver (un)load */
+
+    battery_update(d);
+
+    if (tick_count % 50 == 0) {   /* changes only when a cpufreq driver (un)loads */
+        size = sizeof(d->freq_levels);
+        if (sysctlbyname("dev.cpu.0.freq_levels", d->freq_levels, &size, NULL, 0) == 0) {
+            sanitize_str(d->freq_levels);
+            /* kern_cpu.c reports "0" for a driver that offers no settable levels */
+            if (strcmp(d->freq_levels, "0") == 0) d->freq_levels[0] = '\0';
+        } else {
+            strlcpy(d->freq_levels, "?", sizeof(d->freq_levels));   /* read failed: no cpufreq at all */
+        }
+    }
 
     {
         static struct gpu_info_cache {
             char model[128];
             int is_nvidia;
+            int is_intel;
+            int pci_unit;        /* vgapciN unit, -1 if no vgapci driver attached */
+            int drm_unit;        /* drmnN unit, -1 while no KMS driver is attached */
+            struct gpu_data tele;   /* last Intel telemetry sample */
         } g_cache[MAX_GPUS];
         static int g_cached_count = 0;
         static int g_init = 0;
@@ -938,21 +1839,25 @@ void gather_data(struct mon_data *d) {
             if (fp) {
                 char line[256];
                 int in_gpu = 0;
-                int pending_nvidia = 0;
+                int pending_nvidia = 0, pending_intel = 0, pending_unit = -1;
                 while (fgets(line, sizeof(line), fp)) {
                     if (strstr(line, "class=0x03")) {
                         in_gpu = 1;
-                        pending_nvidia = 0;
+                        pending_nvidia = pending_intel = 0;
+                        /* header is "vgapci0@pci0:0:2:0:" - unit follows the name */
+                        pending_unit = strncmp(line, "vgapci", 6) == 0 ? atoi(line + 6) : -1;
                         continue;
                     }
                     if (in_gpu && line[0] != ' ' && line[0] != '\t') {
                         in_gpu = 0;
-                        pending_nvidia = 0;
+                        pending_nvidia = pending_intel = 0;
                     }
                     if (!in_gpu) continue;
                     if (strstr(line, "vendor") && strstr(line, "=")) {
                         if (strstr(line, "NVIDIA") || strstr(line, "nvidia"))
                             pending_nvidia = 1;
+                        if (strstr(line, "Intel"))
+                            pending_intel = 1;
                     }
                     if (strstr(line, "device") && strstr(line, "=") && g_cached_count < MAX_GPUS) {
                         char *start = strchr(line, '\'');
@@ -967,9 +1872,12 @@ void gather_data(struct mon_data *d) {
                                     (strstr(g_cache[g_cached_count].model, "GeForce") != NULL) ||
                                     (strstr(g_cache[g_cached_count].model, "Quadro") != NULL) ||
                                     (strstr(g_cache[g_cached_count].model, "Tesla") != NULL);
+                                g_cache[g_cached_count].is_intel = pending_intel && !g_cache[g_cached_count].is_nvidia;
+                                g_cache[g_cached_count].pci_unit = pending_unit;
+                                g_cache[g_cached_count].drm_unit = -1;
                                 g_cached_count++;
                                 in_gpu = 0;
-                                pending_nvidia = 0;
+                                pending_nvidia = pending_intel = 0;
                             }
                         }
                     }
@@ -985,7 +1893,9 @@ void gather_data(struct mon_data *d) {
             strlcpy(d->gpus[i].model, g_cache[i].model, sizeof(d->gpus[i].model));
             d->gpus[i].active = 1;
             d->gpus[i].freq_mhz = 0; d->gpus[i].temp_c = -1;
+            d->gpus[i].freq_act_mhz = 0; d->gpus[i].freq_max_mhz = 0; d->gpus[i].throttled = -1;
             d->gpus[i].util_pct = -1; d->gpus[i].vram_used_mib = -1; d->gpus[i].vram_total_mib = -1;
+            d->gpus[i].kms = 0;
         }
 
         int have_nvidia = 0;
@@ -1038,16 +1948,23 @@ void gather_data(struct mon_data *d) {
                     if (sysctlbyname(sysnode, &gtemp, &sz, NULL, 0) == 0) d->gpus[i].temp_c = gtemp;
                 }
             } else {
-                int gfreq; size_t sz = sizeof(gfreq);
-                int drm_idx = 0;
-                for (int j = 0; j < i; j++)
-                    if (!g_cache[j].is_nvidia) drm_idx++;
-                char node[64];
-                snprintf(node, sizeof(node), "dev.drm.%d.gt_cur_freq_mhz", drm_idx);
-                if (sysctlbyname(node, &gfreq, &sz, NULL, 0) == 0) d->gpus[i].freq_mhz = gfreq;
-                else {
-                    snprintf(node, sizeof(node), "dev.drmn.%d.gt_cur_freq_mhz", drm_idx);
-                    if (sysctlbyname(node, &gfreq, &sz, NULL, 0) == 0) d->gpus[i].freq_mhz = gfreq;
+                /* The KMS driver (i915kms/amdgpu) may be kldloaded after
+                 * monbsd starts, so keep looking until it shows up. */
+                if ((g_cache[i].drm_unit < 0 && tick_count % 5 == 0) ||
+                    (g_cache[i].drm_unit >= 0 && tick_count % 50 == 0))      /* also notice a detach */
+                    g_cache[i].drm_unit = find_drm_unit(g_cache[i].pci_unit);
+                d->gpus[i].kms = g_cache[i].drm_unit >= 0;
+                if (g_cache[i].is_intel && tick_count % 5 == 0) {
+                    memset(&g_cache[i].tele, 0, sizeof(g_cache[i].tele));
+                    g_cache[i].tele.throttled = -1;
+                    if (g_cache[i].drm_unit >= 0)
+                        read_intel_gpu(&g_cache[i].tele, g_cache[i].drm_unit);
+                }
+                if (g_cache[i].is_intel) {
+                    d->gpus[i].freq_mhz = g_cache[i].tele.freq_mhz;
+                    d->gpus[i].freq_act_mhz = g_cache[i].tele.freq_act_mhz;
+                    d->gpus[i].freq_max_mhz = g_cache[i].tele.freq_max_mhz;
+                    d->gpus[i].throttled = g_cache[i].tele.throttled;
                 }
             }
         }
@@ -1238,7 +2155,8 @@ void print_val(int y, int x, int w, const char *lbl, const char *val) {
 
 void print_bar(int y, int x, int w, double pct, const char *lbl) {
     if (w < 15 || y < 1) return;
-    if (pct < 0) pct = 0; if (pct > 100) pct = 100;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
     move_cursor(y, x); set_color(37); 
     int lbl_len = strlen(lbl); if (lbl_len > w / 2) lbl_len = w / 2;
     printf("%.*s ", lbl_len, lbl); reset_color();
@@ -1284,6 +2202,11 @@ static void render_system_box(struct mon_data *d, int box_top, int box_bot, int 
     if (d->pci_device_count >= 0) snprintf(buf, sizeof(buf), "%d devices", d->pci_device_count);
     else strlcpy(buf, "N/A", sizeof(buf));
     if (r < box_bot) print_val(r++, 3, col_w - 4, "PCI Devices:", buf);
+    if (d->pcie_device_count >= 0)
+        snprintf(buf, sizeof(buf), "%d (ASPM on: %d)", d->pcie_device_count, d->pcie_aspm_count);
+    else
+        strlcpy(buf, "N/A (needs root)", sizeof(buf));
+    if (d->pci_device_count >= 0 && r < box_bot) print_val(r++, 3, col_w - 4, "PCIe Links:", buf);
     if (g_privileged_note_visible && r < box_bot) print_val(r++, 3, col_w - 4, "Note:", g_privileged_note);
     if (d->pkg_count >= 0) snprintf(buf, sizeof(buf), "%d installed", d->pkg_count);
     else strlcpy(buf, "N/A", sizeof(buf));
@@ -1307,9 +2230,25 @@ static void render_thermal_power_box(struct mon_data *d, int box_top, int box_bo
     char buf[256];
     int r = box_top + 2;
     if (r < box_bot) draw_heading(r++, c2x + 2, c2inner, 36, "THERMAL");
-    if (d->cpu_temp >= 0) snprintf(buf, sizeof(buf), "%.1f °C", d->cpu_temp);
+    if (d->cpu_temp >= 0) snprintf(buf, sizeof(buf), "%.1f °C (%s)", d->cpu_temp, d->cpu_temp_src);
     else strlcpy(buf, "N/A", sizeof(buf));
     if (r < box_bot) print_val(r++, c2x + 2, c2inner, "CPU Temp:", buf);
+    if (d->cpu_tjmax >= 0 && r < box_bot) {
+        snprintf(buf, sizeof(buf), "%.0f °C%s", d->cpu_tjmax,
+            d->cpu_tcc_tripped > 0 ? " (TCC tripped)" : "");
+        print_val(r++, c2x + 2, c2inner, "TjMax:", buf);
+    }
+    if (d->tz_temp >= 0 && r < box_bot) {
+        snprintf(buf, sizeof(buf), "%.1f °C", d->tz_temp);
+        if (d->tz_psv > 0) {
+            size_t len = strlen(buf);
+            snprintf(buf + len, sizeof(buf) - len, " (psv %.0f", d->tz_psv);
+            len = strlen(buf);
+            if (d->tz_crt > 0) snprintf(buf + len, sizeof(buf) - len, ", crt %.0f)", d->tz_crt);
+            else snprintf(buf + len, sizeof(buf) - len, ")");
+        }
+        print_val(r++, c2x + 2, c2inner, "ACPI Zone:", buf);
+    }
     if (r < box_bot) print_val(r++, c2x + 2, c2inner, "State:", d->thermal_state);
     snprintf(buf, sizeof(buf), "%.0f MHz (%c)", d->live_freq_mhz, d->freq_trend > 0 ? '+' : (d->freq_trend < 0 ? '-' : '='));
     if (r < box_bot) print_val(r++, c2x + 2, c2inner, "Live Freq:", buf);
@@ -1328,14 +2267,32 @@ static void render_thermal_power_box(struct mon_data *d, int box_top, int box_bo
                 size_t len = strlen(buf);
                 snprintf(buf + len, sizeof(buf) - len, " | %.0f C", d->gpus[i].temp_c);
             }
-        } else if (d->gpus[i].temp_c >= 0 && d->gpus[i].freq_mhz > 0) {
-            snprintf(buf, sizeof(buf), "%.0f MHz | %.0f C", d->gpus[i].freq_mhz, d->gpus[i].temp_c);
+        } else if (d->gpus[i].freq_act_mhz > 0 || d->gpus[i].freq_mhz > 0) {
+            /* Intel i915: actual frequency (requested in parentheses when
+             * it differs), hardware maximum, throttle flag. */
+            double act = d->gpus[i].freq_act_mhz > 0 ? d->gpus[i].freq_act_mhz : d->gpus[i].freq_mhz;
+            snprintf(buf, sizeof(buf), "%.0f MHz", act);
+            size_t len = strlen(buf);
+            if (d->gpus[i].freq_act_mhz > 0 && d->gpus[i].freq_mhz > 0 &&
+                d->gpus[i].freq_act_mhz != d->gpus[i].freq_mhz) {
+                snprintf(buf + len, sizeof(buf) - len, " (req %.0f)", d->gpus[i].freq_mhz);
+                len = strlen(buf);
+            }
+            if (d->gpus[i].freq_max_mhz > 0)
+                snprintf(buf + len, sizeof(buf) - len, " / %.0f", d->gpus[i].freq_max_mhz);
+            len = strlen(buf);
+            if (d->gpus[i].temp_c >= 0)
+                snprintf(buf + len, sizeof(buf) - len, " | %.0f C", d->gpus[i].temp_c);
+            if (d->gpus[i].throttled > 0) {
+                len = strlen(buf);
+                snprintf(buf + len, sizeof(buf) - len, " THROTTLED");
+            }
         } else if (d->gpus[i].temp_c >= 0) {
             snprintf(buf, sizeof(buf), "%.0f C", d->gpus[i].temp_c);
-        } else if (d->gpus[i].freq_mhz > 0) {
-            snprintf(buf, sizeof(buf), "%.0f MHz", d->gpus[i].freq_mhz);
+        } else if (d->gpus[i].kms) {
+            strlcpy(buf, "drm-kmod loaded", sizeof(buf));
         } else {
-            strlcpy(buf, "Active", sizeof(buf));
+            strlcpy(buf, "No KMS driver", sizeof(buf));
         }
         if (r < box_bot) print_val(r++, c2x + 2, c2inner, "  Status:", buf);
 
@@ -1354,6 +2311,15 @@ static void render_thermal_power_box(struct mon_data *d, int box_top, int box_bo
     if (r < box_bot) draw_heading(r++, c2x + 2, c2inner, 36, "POWER & ACPI");
     if (r < box_bot) print_val(r++, c2x + 2, c2inner, "powerd:", d->powerd_running ? "Running ✓" : "Stopped ✗");
     if (r < box_bot) print_val(r++, c2x + 2, c2inner, "powerdxx:", d->powerdxx_running ? "Running ✓" : "Stopped ✗");
+    if (d->powerd_running && d->powerdxx_running && r < box_bot)
+        print_val(r++, c2x + 2, c2inner, "Warning:", "both daemons running");
+    if (r < box_bot) print_val(r++, c2x + 2, c2inner, "cpufreq:", d->cpufreq_driver);
+    if (d->epp >= 0 && r < box_bot) {
+        snprintf(buf, sizeof(buf), "%d (0=perf, %d=eff)", d->epp, d->epp_max > 0 ? d->epp_max : 255);
+        print_val(r++, c2x + 2, c2inner, "EPP:", buf);
+    }
+    if (d->acline >= 0 && r < box_bot)
+        print_val(r++, c2x + 2, c2inner, "AC Line:", d->acline ? "Online" : "Offline");
     if (r < box_bot) print_val(r++, c2x + 2, c2inner, "Cx Lowest:", d->cx_lowest);
     if (r < box_bot) {
         char cx_buf[256];
@@ -1369,6 +2335,12 @@ static void render_thermal_power_box(struct mon_data *d, int box_top, int box_bo
     r++;
     if (r < box_bot) draw_heading(r++, c2x + 2, c2inner, 36, "FREQ RANGE");
     char *pp = d->freq_levels;
+    if (*pp == '\0' && r < box_bot)
+        draw_heading(r++, c2x + 4, c2inner - 2, 0, "hardware-managed (no levels)");
+    else if (*pp == '?' && r < box_bot) {
+        draw_heading(r++, c2x + 4, c2inner - 2, 0, "no cpufreq driver");
+        pp++;
+    }
     while (*pp && r < box_bot) {
         char level[32]; int n; if (sscanf(pp, "%31s%n", level, &n) != 1) break;
         char *slash = strchr(level, '/');
@@ -1420,7 +2392,7 @@ static void render_network_disks_box(struct mon_data *d, int box_top, int box_bo
 }
 
 void render(struct mon_data *d) {
-    int col_w = term_width / 3 - 1; if (col_w < 30) col_w = 30;
+    int col_w = term_width / 3 - 1;
     int h = term_height - 6;
     int box_top = 5;
     int box_bot = box_top + h - 1;
@@ -1433,6 +2405,195 @@ void render(struct mon_data *d) {
     render_network_disks_box(d, box_top, box_bot, h, col_w);
 }
 
+/* ============================ Single instance ============================ */
+/*
+ * One monbsd per user: an exclusive flock(2) on a per-uid file in /tmp. The
+ * kernel drops the lock when the process dies, so a crash never leaves a
+ * stale lock. The file is opened O_NOFOLLOW and must be a regular file owned
+ * by us with a single link, so another user cannot redirect it with a
+ * symlink or hard link. Returns 0 (locked), -1 (held; *holder = its pid or
+ * 0) or -2 (file unusable: carry on without the lock).
+ */
+static int g_lock_fd = -1;
+
+static int acquire_instance_lock(const char *path, pid_t *holder) {
+    struct stat st;
+    char buf[32];
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    *holder = 0;
+    if (fd < 0) return -2;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_nlink != 1) {
+        close(fd);
+        return -2;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EWOULDBLOCK) {
+            ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+            if (n > 0) { buf[n] = '\0'; *holder = (pid_t)atoi(buf); }
+            close(fd);
+            return -1;
+        }
+        close(fd);
+        return -2;
+    }
+    if (ftruncate(fd, 0) == 0) {
+        int n = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+        if (pwrite(fd, buf, (size_t)n, 0) < 0) { /* the pid is only informational */ }
+    }
+    g_lock_fd = fd;                       /* held for the life of the process */
+    return 0;
+}
+
+/* ================================ --check ================================ */
+/*
+ * Reports, without starting the UI, which probes work on this machine and the
+ * exact line that fixes each one that does not. Every fix is a FreeBSD
+ * command or loader.conf/rc.conf setting.
+ */
+static int g_chk_warn = 0, g_chk_fail = 0;
+
+static void chk(FILE *o, const char *lvl, const char *what, const char *fix) {
+    fprintf(o, "[%s] %s\n", lvl, what);
+    if (fix != NULL) fprintf(o, "       fix: %s\n", fix);
+    if (strcmp(lvl, "WARN") == 0) g_chk_warn++;
+    else if (strcmp(lvl, "FAIL") == 0) g_chk_fail++;
+}
+
+static int chk_sysctl_exists(const char *name) {
+    size_t sz = 0;
+    return sysctlbyname(name, NULL, &sz, NULL, 0) == 0;
+}
+
+static int chk_exec(const char *path) { return access(path, X_OK) == 0; }
+
+/* Counts of powerd(8) / powerd++ processes by exact ki_comm; -1 if unreadable. */
+static int chk_power_daemons(int *nd, int *ndxx) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t len = 0;
+    *nd = *ndxx = 0;
+    if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0) return -1;
+    len += len / 4 + 8 * sizeof(struct kinfo_proc);
+    struct kinfo_proc *kp = malloc(len);
+    if (kp == NULL) return -1;
+    if (sysctl(mib, 3, kp, &len, NULL, 0) != 0) { free(kp); return -1; }
+    for (size_t i = 0; i < len / sizeof(*kp); i++) {
+        int k = power_daemon_kind(kp[i].ki_comm);
+        if (k == 1) (*nd)++;
+        else if (k == 2) (*ndxx)++;
+    }
+    free(kp);
+    return 0;
+}
+
+int run_check(FILE *o) {
+    char b[256], w[4096];
+    size_t sz;
+    g_chk_warn = g_chk_fail = 0;
+
+    fprintf(o, "monbsd %s configuration check\n\n", VERSION);
+
+    sz = sizeof(b); memset(b, 0, sizeof(b));
+    if (sysctlbyname("kern.osrelease", b, &sz, NULL, 0) == 0) { snprintf(w, sizeof(w), "FreeBSD %s", b); chk(o, " OK ", w, NULL); }
+    else chk(o, "FAIL", "kern.osrelease unreadable: monbsd needs FreeBSD", NULL);
+
+    sz = sizeof(b); memset(b, 0, sizeof(b));
+    int is_amd = sysctlbyname("hw.model", b, &sz, NULL, 0) == 0 && strstr(b, "AMD") != NULL;
+
+    if (g_cpuctl_fd >= 0) chk(o, " OK ", "/dev/cpuctl0 open: live frequency from APERF/MPERF", NULL);
+    else if (access("/dev/cpuctl0", F_OK) != 0)
+        chk(o, "WARN", "/dev/cpuctl0 missing: no live frequency (the cpufreq sysctl is shown instead)",
+            "kldload cpuctl && sysrc -f /boot/loader.conf cpuctl_load=YES");
+    else chk(o, "WARN", "/dev/cpuctl0 exists but monbsd could not open it (needs root at startup)",
+            "install the setuid binary: sudo make install");
+
+    if (chk_sysctl_exists("dev.cpu.0.temperature")) chk(o, " OK ", "CPU temperature sensor (dev.cpu.0.temperature)", NULL);
+    else if (is_amd) chk(o, "WARN", "no CPU temperature sensor", "kldload amdtemp && sysrc -f /boot/loader.conf amdtemp_load=YES");
+    else chk(o, "WARN", "no CPU temperature sensor", "kldload coretemp && sysrc -f /boot/loader.conf coretemp_load=YES");
+
+    if (chk_sysctl_exists("hw.acpi.thermal.tz0.temperature")) chk(o, " OK ", "ACPI thermal zone (hw.acpi.thermal.tz0)", NULL);
+    else chk(o, "INFO", "no ACPI thermal zone: the thermal state row shows the CPU sensor only", NULL);
+
+    sz = sizeof(b); memset(b, 0, sizeof(b));
+    int have_drv = sysctlbyname("dev.cpu.0.freq_driver", b, &sz, NULL, 0) == 0;
+    int hwp = have_drv && (strncmp(b, "hwpstate_intel", 14) == 0 || strncmp(b, "hwpstate_amd", 12) == 0);
+    if (have_drv) { snprintf(w, sizeof(w), "cpufreq driver: %s", b); chk(o, " OK ", w, NULL); }
+    else chk(o, "WARN", "no cpufreq driver (virtual machine or unsupported CPU): frequency control unavailable",
+            "check 'sysctl dev.cpu.0' and the machdep.hwpstate_* tunables in loader.conf(5)");
+
+    sz = sizeof(w); memset(w, 0, sizeof(w));
+    if (sysctlbyname("dev.cpu.0.freq_levels", w, &sz, NULL, 0) == 0 && strcmp(w, "0") != 0 && w[0] != '\0')
+        chk(o, " OK ", "frequency levels listed: the 'f' key can pin a frequency", NULL);
+    else if (hwp) chk(o, "INFO", "frequency is hardware-managed (no levels): use 'e' (EPP) instead of 'f'", NULL);
+    else chk(o, "INFO", "no frequency levels: the 'f' key is unavailable", NULL);
+
+    if (chk_sysctl_exists("dev.hwpstate_intel.0.epp") || chk_sysctl_exists("dev.hwpstate_amd.0.epp"))
+        chk(o, " OK ", "energy/performance preference (EPP) available: the 'e' key works", NULL);
+    else chk(o, "INFO", "no EPP node (needs Intel HWP or AMD CPPC): the 'e' key is unavailable", NULL);
+
+    int nd, ndxx;
+    if (chk_power_daemons(&nd, &ndxx) != 0) chk(o, "INFO", "could not read the process table to look for powerd", NULL);
+    else if (nd + ndxx > 1) chk(o, "WARN", "both powerd and powerd++ are running: they fight over the frequency",
+            "stop one: service powerd stop   (or: service powerdxx stop)");
+    else if (nd + ndxx == 1) chk(o, " OK ", nd ? "powerd is running" : "powerd++ is running", NULL);
+    else if (hwp) chk(o, "INFO", "no power daemon: not needed, the CPU manages its own frequency", NULL);
+    else chk(o, "WARN", "no power daemon running: the frequency will not follow load",
+            "sysrc powerd_enable=YES && service powerd start   (or pkg install powerdxx)");
+
+    if (g_pci_rw_fd >= 0) chk(o, " OK ", "/dev/pci open read-write: PCI enumeration and PCIe/ASPM link status", NULL);
+    else {
+        int fd = open("/dev/pci", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) { close(fd); chk(o, "WARN", "/dev/pci is read-only here: device count works, PCIe/ASPM shows N/A (root-only: /dev/pci is root:wheel 0644 and PCIOCREAD needs a write open)", "install the setuid binary (sudo make install); securelevel must be -1 or 0"); }
+        else chk(o, "WARN", "/dev/pci not readable: falling back to pciconf(8)", "check the devfs rules for /dev/pci");
+    }
+
+    if (!chk_exec("/usr/sbin/pciconf")) chk(o, "WARN", "/usr/sbin/pciconf missing: GPU names unavailable", "it is part of the FreeBSD base system");
+    if (!chk_exec("/usr/sbin/swapinfo")) chk(o, "WARN", "/usr/sbin/swapinfo missing: swap shows 0", "it is part of the FreeBSD base system");
+    if (chk_exec("/usr/local/sbin/pkg")) chk(o, " OK ", "pkg(8) found: package counts", NULL);
+    else chk(o, "INFO", "pkg(8) not bootstrapped: package/port counts show N/A", "pkg bootstrap");
+    if (chk_exec(NVIDIA_SMI_PATH)) chk(o, " OK ", "nvidia-smi found: NVIDIA utilization, VRAM, temperature", NULL);
+    else chk(o, "INFO", "nvidia-smi not found: only matters for NVIDIA GPUs (it comes with the NVIDIA driver)", NULL);
+
+    if (chk_sysctl_exists("dev.drmn.0.%parent")) chk(o, " OK ", "a drm-kmod KMS driver is attached: GPU frequency and throttle state", NULL);
+    else if (chk_sysctl_exists("dev.vgapci.0.%desc"))
+        chk(o, "INFO", "no drm-kmod driver attached to the display adapter: GPU telemetry is limited to its name",
+            "pkg install drm-kmod && sysrc kld_list+=i915kms   (amdgpu for AMD)");
+
+    if (chk_sysctl_exists("hw.acpi.battery.life")) chk(o, " OK ", "battery present", NULL);
+    else chk(o, "INFO", "no ACPI battery: the battery section shows AC power", NULL);
+
+    struct stat st;
+    if (stat(MONBSD_CTL_PATH, &st) != 0)
+        chk(o, "WARN", "control helper not installed: the e / x / p / f keys do nothing", "sudo make install");
+    else if (!(st.st_mode & S_ISUID))
+        chk(o, "WARN", "control helper is not setuid: the control keys will be refused", "sudo make install");
+    else {
+        int ok = getuid() == 0 || getgid() == st.st_gid;
+        gid_t groups[NGROUPS_MAX + 1];
+        int n = ok ? 0 : getgroups(NGROUPS_MAX, groups);
+        for (int i = 0; i < n && !ok; i++) ok = groups[i] == st.st_gid;
+        struct group *gr = getgrgid(st.st_gid);
+        const char *gname = gr != NULL ? gr->gr_name : "?";
+        if (ok) { snprintf(w, sizeof(w), "control helper installed; you are in group %s", gname); chk(o, " OK ", w, NULL); }
+        else {
+            snprintf(w, sizeof(w), "control helper installed but you are not in group %s: the control keys will be refused", gname);
+            snprintf(b, sizeof(b), "pw groupmod %s -m <your-login>   (then log in again)", gname);
+            chk(o, "WARN", w, b);
+        }
+    }
+
+    fprintf(o, "\n%d warning(s), %d failure(s)\n", g_chk_warn, g_chk_fail);
+    return g_chk_fail ? 1 : 0;
+}
+
+static void usage(FILE *o) {
+    fprintf(o,
+        "usage: monbsd [-c | --check] [-h | --help] [-V | --version] [--no-lock]\n"
+        "  -c, --check    check this system's dependencies and print the fix for each gap\n"
+        "  -V, --version  print the version\n"
+        "  --no-lock      allow a second instance (normally one per user)\n"
+        "keys: q quit  e EPP  x Cx limit  f pin frequency  p powerd mode (f, p ask twice)\n");
+}
+
 /* ================================ main ================================ */
 /*
  * Resolves the invoking (pre-sudo) user's home directory and its mount
@@ -1441,7 +2602,15 @@ void render(struct mon_data *d) {
  * pressed. Must run before enable_raw_mode()/gather_data() so that
  * privilege-sensitive setup (env sanitization) happens first.
  */
-int main() {
+int main(int argc, char **argv) {
+    int opt_check = 0, opt_nolock = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(stdout); return 0; }
+        else if (strcmp(argv[i], "-V") == 0 || strcmp(argv[i], "--version") == 0) { printf("monbsd %s\n", VERSION); return 0; }
+        else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--check") == 0) opt_check = 1;
+        else if (strcmp(argv[i], "--no-lock") == 0) opt_nolock = 1;
+        else { fprintf(stderr, "monbsd: unknown option '%s'\n", argv[i]); usage(stderr); return 64; }
+    }
     char resolved_home[MAXPATHLEN] = "";
     char resolved_home_dir[MAXPATHLEN] = "";
     {
@@ -1497,12 +2666,16 @@ int main() {
     }
     free(term);
 
+    /* /dev/pci must be opened O_RDWR for PCIOCREAD (PCIe link status); it is
+     * root-only that way, so take it now and keep it after the drop. Failure
+     * is normal for a non-root, non-setuid run: PCIe detail shows N/A. */
+    g_pci_rw_fd = open("/dev/pci", O_RDWR | O_CLOEXEC);
+
 #if MONBSD_X86
-    /* Acquire privileged device fds while still euid root. Credentials are
-     * checked at open(2) time, so later RDMSR ioctls and I/O-port access
-     * work after the privilege drop. O_CLOEXEC keeps them out of children. */
+    /* Acquire the privileged device fd while still euid root. Credentials are
+     * checked at open(2) time, so later RDMSR ioctls work after the
+     * privilege drop. O_CLOEXEC keeps it out of children. */
     g_cpuctl_fd = open("/dev/cpuctl0", O_RDWR | O_CLOEXEC);
-    g_io_fd = open("/dev/io", O_RDWR | O_CLOEXEC);
 #endif
 
     /* Drop privileges permanently before starting the UI; fail closed. */
@@ -1516,51 +2689,76 @@ int main() {
     }
 
 #if MONBSD_X86
-    if (g_cpuctl_fd < 0 || g_io_fd < 0) {
-        fprintf(stderr, "monbsd: privileged CPU/I/O device access unavailable; some metrics will be disabled\n");
+    if (g_cpuctl_fd < 0) {
+        /* Not an error: coretemp/amdtemp and cpufreq sysctls cover the common
+         * case; only MSR-derived live frequency is lost. */
         snprintf(g_privileged_note, sizeof(g_privileged_note),
-            "no /dev/cpuctl0 or /dev/io: CPU Temp/PCI via fallback");
+            "no /dev/cpuctl0: live freq from sysctl");
         g_privileged_note_visible = 1;
     }
 #endif
+
+    if (opt_check) return run_check(stdout);
 
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fprintf(stderr, "monbsd: stdin and stdout must be a terminal\n");
         exit(1);
     }
 
+    if (!opt_nolock) {
+        char lockpath[64];
+        pid_t holder;
+        snprintf(lockpath, sizeof(lockpath), "/tmp/monbsd.%u.lock", (unsigned)getuid());
+        int lr = acquire_instance_lock(lockpath, &holder);
+        if (lr == -1) {
+            if (holder > 0) fprintf(stderr, "monbsd: already running (pid %d); use --no-lock to start another\n", (int)holder);
+            else fprintf(stderr, "monbsd: already running; use --no-lock to start another\n");
+            exit(1);
+        }
+    }
+
     struct mon_data d = {0};
     strlcpy(d.home_path, resolved_home, sizeof(d.home_path));
     strlcpy(d.home_dir, resolved_home_dir, sizeof(d.home_dir));
-    enable_raw_mode();
-    signal(SIGWINCH, handle_sigwinch);
-    {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = handle_exit_signal;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = 0;    /* no SA_RESTART: let usleep()/read() return early */
-        sigaction(SIGINT, &sa, NULL);
-        sigaction(SIGTERM, &sa, NULL);
-        sigaction(SIGHUP, &sa, NULL);
-    }
+    static char outbuf[1 << 16];
+    setvbuf(stdout, outbuf, _IOFBF, sizeof(outbuf));   /* one write(2) per frame: no tearing */
+    install_signal_handlers();
     get_terminal_size();
-    clear_screen();
+    enable_raw_mode();
     while (1) {
-        if (exit_signo != 0) { clear_screen(); exit(128 + exit_signo); }
+        if (exit_signo != 0) exit(128 + exit_signo);
         if (resize_pending) { get_terminal_size(); resize_pending = 0; clear_screen(); }
         gather_data(&d);
+        __atomic_add_fetch(&tick_count, 1, __ATOMIC_RELEASE);
         printf("\033[?2026h");  // Begin synchronized update
-        printf("\033[?25l");    // Hide cursor during redraw
-        render(&d);
-        move_cursor(term_height, 1);
-        printf("%*s", term_width, "");
-        move_cursor(term_height, 1);
-        printf(" 'q' to quit | %s | Tick: %u", VERSION, ++tick_count);
-        printf("\033[?25h");    // Show cursor
+        if (term_width < MIN_W || term_height < MIN_H) {
+            draw_too_small();
+        } else {
+            char foot[512];
+            render(&d);
+            build_footer(foot, sizeof(foot), term_width);
+            move_cursor(term_height, 1);
+            printf("%s", foot);
+        }
         printf("\033[?2026l");  // End synchronized update
         fflush(stdout);
-        char c; if (read(STDIN_FILENO, &c, 1) > 0) if (c == 'q' || c == 'Q' || c == 3) { clear_screen(); exit(0); }
+        if (ferror(stdout)) exit(1);        /* the terminal went away */
+
+        unsigned char kb[64];
+        ssize_t nr;
+        int cmd = 0, again = 0, quit = 0;
+        key_reset();
+        for (int reads = 0; reads < 16 && !quit && (nr = read(STDIN_FILENO, kb, sizeof(kb))) > 0; reads++) {
+            for (ssize_t i = 0; i < nr; i++) {
+                int k = key_feed(kb[i]);
+                if (k == 'q' || k == 'Q' || k == 3) { quit = 1; break; }
+                if (k != 0 && cmd == 0) cmd = k;        /* one command per frame; type-ahead is dropped */
+                else if (k == cmd && (k == 'p' || k == 'f')) again = 1;   /* "pp": the confirming press */
+            }
+        }
+        if (quit) exit(0);
+        if (cmd != 0) handle_command(&d, cmd);
+        if (again) handle_command(&d, cmd);
         usleep(100000);
     }
     return 0;
