@@ -4,6 +4,15 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed (verified against the kernel source)
+- EPP scale: `hwpstate_intel` takes percentages 0-100 on releng/14.0-14.3, stable/14, releng/15.0 and stable/15 and
+  raw 0-255 only on main (verified in `hwpstate_intel.c`); the node description states which. monbsd and the helper
+  read it (`sysctl.oiddescr`), offer 0/25/50/100 or 0/64/128/255 accordingly, and the helper refuses a value above
+  the scale instead of collecting EINVAL from every CPU. `hwpstate_amd` has no `epp` node before main.
+- PCIe/ASPM: `pci_ioctl()` returns `EPERM` to `PCIOCREAD` on a read-only `/dev/pci` descriptor, and `/dev/pci` is
+  root:wheel 0644, so the counts were always 0. monbsd now opens `/dev/pci` read-write at startup while root and keeps
+  the descriptor after the privilege drop (like `/dev/cpuctl0`); without it the row shows `N/A (needs root)`.
+
 ### Fixed (battery shown as "No battery")
 - Root cause: `ACPI_BATT_STAT_NOT_PRESENT` is `0x7` (DISCHARG|CHARGING|CRITICAL, `acpiio.h`), a value and not a flag.
   monbsd tested `state & NOT_PRESENT`, true for any single bit, so a discharging (1), charging (2) or critical (4)

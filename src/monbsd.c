@@ -83,7 +83,8 @@
  * O_CLOEXEC so that no forked child inherits it. Because credentials are
  * checked at open(2) time, the later RDMSR ioctls keep working once the
  * descriptor is held. Everything else (including PCI enumeration, which
- * opens /dev/pci read-only; mode 0644) works unprivileged. main() then permanently drops the effective, real and saved gid
+ * opens /dev/pci read-only; mode 0644) works unprivileged, but PCIe link
+ * detail needs a read-write /dev/pci, opened while root. main() then permanently drops the effective, real and saved gid
  * and uid back to the invoking user's (setresgid/setresuid) before the
  * UI starts, and treats a failed drop as fatal - so the render loop does
  * not run with an elevated effective uid.
@@ -186,7 +187,8 @@ struct mon_data {
     double tz_psv, tz_hot, tz_crt;   /* that zone's trip points (-1 = unset) */
     char thermal_state[32];
     char cpufreq_driver[32];  /* dev.cpu.0.freq_driver, e.g. "hwpstate_intel0" */
-    int epp;                  /* energy/performance preference 0..255, -1 = n/a */
+    int epp;                  /* energy/performance preference, -1 = n/a */
+    int epp_max;              /* top of its scale: 100 (14.x/15.0) or 255 (main) */
     int cx_count;             /* C-states in dev.cpu.0.cx_supported (0 = unknown) */
     int acline;               /* hw.acpi.acline: 1 online, 0 offline, -1 unknown */
     double live_freq_mhz; 
@@ -583,8 +585,11 @@ static int pciconf_pci_count(void);
 
 /*
  * PCI Express link status of one function, read through PCIOCREAD on the
- * already-open /dev/pci descriptor (a read-only descriptor suffices:
- * pci_open() only gates FWRITE opens on securelevel). Walks the standard
+ * already-open /dev/pci descriptor. The descriptor must be opened
+ * O_RDWR: pci_ioctl() answers EPERM to PCIOCREAD on a read-only one
+ * (sys/dev/pci/pci_user.c: only PCIOCGETCONF, PCIOCGETBAR and PCIOCLISTVPD
+ * are allowed without FWRITE), and /dev/pci is root:wheel 0644, so only root
+ * can open it that way. Walks the standard
  * capability list for PCIY_EXPRESS and returns 1 (PCIe function) or 0.
  * *aspm is set to 1 if either ASPM state (L0s/L1) is enabled in the
  * Link Control register. Offsets are the ones in <dev/pci/pcireg.h>.
@@ -664,12 +669,28 @@ int pci_scan_fd(int fd, int *pcie, int *aspm) {
     return total;
 }
 
-/* Opens /dev/pci read-only (mode 0644, any user, any securelevel) and scans. */
+/*
+ * Descriptor opened O_RDWR at startup while still root (see main()); -1 when
+ * that was not possible (not setuid/root, or securelevel > 0 refuses a write
+ * open). Like the cpuctl descriptor it is credential-checked at open time and
+ * stays usable after the privilege drop.
+ */
+static int g_pci_rw_fd = -1;
+
+/*
+ * With the read-write descriptor: device count plus PCIe/ASPM counts. Without
+ * it: a read-only open still enumerates (PCIOCGETCONF is allowed), but the
+ * PCIe detail needs PCIOCREAD, so it is reported unknown (-1) - never as a
+ * misleading 0.
+ */
 int pci_scan(int *pcie, int *aspm) {
+    if (g_pci_rw_fd >= 0) return pci_scan_fd(g_pci_rw_fd, pcie, aspm);
     int fd = open("/dev/pci", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    int n = pci_scan_fd(fd, pcie, aspm);
+    int dummy_pcie, dummy_aspm;
+    int n = pci_scan_fd(fd, &dummy_pcie, &dummy_aspm);
     close(fd);
+    *pcie = *aspm = -1;
     return n;
 }
 
@@ -997,6 +1018,37 @@ static int power_daemon_kind(const char *comm) {
  * use; under AMD's Cool'n'Quiet P-state mode the node is absent and d->epp
  * stays -1. Also counts the supported C-states.
  */
+/*
+ * The kernel states the scale of an "epp" node in its description: FreeBSD
+ * 14.x/15.0 hwpstate_intel says "(range from 0, most performant, through 100,
+ * most efficient)" and takes percentages; main says "through 255" and takes the
+ * raw register value; hwpstate_amd (main only) says "to 255". The description
+ * is read through sysctl.oiddescr (CTL_SYSCTL/CTL_SYSCTL_OIDDESCR, the same
+ * path sysctl -d uses). Returns the upper bound, or -1 if it cannot be read.
+ */
+static int epp_range_max(const char *node) {
+    int mib[CTL_MAXNAME + 2], name[CTL_MAXNAME];
+    size_t nlen = CTL_MAXNAME, dsz;
+    char descr[256];
+    const char *p;
+
+    if (sysctlnametomib(node, name, &nlen) != 0 || nlen == 0 || nlen > CTL_MAXNAME) return -1;
+    mib[0] = CTL_SYSCTL;
+    mib[1] = CTL_SYSCTL_OIDDESCR;
+    memcpy(mib + 2, name, nlen * sizeof(int));
+    dsz = sizeof(descr) - 1;
+    memset(descr, 0, sizeof(descr));
+    if (sysctl(mib, (u_int)(nlen + 2), descr, &dsz, NULL, 0) != 0) return -1;
+    descr[sizeof(descr) - 1] = '\0';
+    p = strstr(descr, "through ");
+    if (p != NULL) p += 8;
+    else if ((p = strstr(descr, " to ")) != NULL) p += 4;
+    else return -1;
+    if (*p < '0' || *p > '9') return -1;
+    long v = strtol(p, NULL, 10);
+    return (v == 100 || v == 255) ? (int)v : -1;
+}
+
 static void read_cpufreq_policy(struct mon_data *d) {
     size_t size = sizeof(d->cpufreq_driver);
     if (sysctlbyname("dev.cpu.0.freq_driver", d->cpufreq_driver, &size, NULL, 0) != 0)
@@ -1008,8 +1060,11 @@ static void read_cpufreq_policy(struct mon_data *d) {
     else if (strncmp(d->cpufreq_driver, "hwpstate_amd", 12) == 0) epp_node = "dev.hwpstate_amd.0.epp";
     if (epp_node != NULL) {
         int e; size_t esz = sizeof(e);
-        if (sysctlbyname(epp_node, &e, &esz, NULL, 0) == 0 && esz == sizeof(e) && e >= 0 && e <= 255)
+        if (sysctlbyname(epp_node, &e, &esz, NULL, 0) == 0 && esz == sizeof(e) && e >= 0 && e <= 255) {
             d->epp = e;
+            d->epp_max = epp_range_max(epp_node);
+            if (d->epp_max < 0) d->epp_max = e > 100 ? 255 : 100;   /* unreadable: infer from the value */
+        }
     }
     char cx[64]; size_t csz = sizeof(cx);
     d->cx_count = 0;
@@ -1107,13 +1162,16 @@ static void ctl_report(const char *what, int rc) {
     ctl_say(m);
 }
 
-/* 'e': step EPP through the presets 0 (performance) .. 255 (efficiency). */
+/* 'e': step EPP through four presets (0, 1/4, 1/2 and all of the way to
+ * efficiency) expressed in the kernel's own scale: 0/25/50/100 or 0/64/128/255. */
 static void ctl_cycle_epp(struct mon_data *d) {
-    static const int presets[] = {0, 64, 128, 255};
     if (d->epp < 0) { ctl_say("EPP: not available (needs HWP or AMD CPPC)"); return; }
-    int next = presets[0];
-    for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++)
-        if (presets[i] > d->epp) { next = presets[i]; break; }
+    int mx = d->epp_max > 0 ? d->epp_max : 255;
+    int presets[4], next;
+    for (int k = 0; k < 4; k++) presets[k] = (mx * (k == 3 ? 4 : k) + 2) / 4;   /* 0, 1/4, 1/2, all */
+    next = presets[0];
+    for (int k = 0; k < 4; k++)
+        if (presets[k] > d->epp) { next = presets[k]; break; }
     char arg[16], what[40];
     snprintf(arg, sizeof(arg), "%d", next);
     snprintf(what, sizeof(what), "EPP %d", next);
@@ -2144,10 +2202,11 @@ static void render_system_box(struct mon_data *d, int box_top, int box_bot, int 
     if (d->pci_device_count >= 0) snprintf(buf, sizeof(buf), "%d devices", d->pci_device_count);
     else strlcpy(buf, "N/A", sizeof(buf));
     if (r < box_bot) print_val(r++, 3, col_w - 4, "PCI Devices:", buf);
-    if (d->pcie_device_count >= 0) {
+    if (d->pcie_device_count >= 0)
         snprintf(buf, sizeof(buf), "%d (ASPM on: %d)", d->pcie_device_count, d->pcie_aspm_count);
-        if (r < box_bot) print_val(r++, 3, col_w - 4, "PCIe Links:", buf);
-    }
+    else
+        strlcpy(buf, "N/A (needs root)", sizeof(buf));
+    if (d->pci_device_count >= 0 && r < box_bot) print_val(r++, 3, col_w - 4, "PCIe Links:", buf);
     if (g_privileged_note_visible && r < box_bot) print_val(r++, 3, col_w - 4, "Note:", g_privileged_note);
     if (d->pkg_count >= 0) snprintf(buf, sizeof(buf), "%d installed", d->pkg_count);
     else strlcpy(buf, "N/A", sizeof(buf));
@@ -2256,7 +2315,7 @@ static void render_thermal_power_box(struct mon_data *d, int box_top, int box_bo
         print_val(r++, c2x + 2, c2inner, "Warning:", "both daemons running");
     if (r < box_bot) print_val(r++, c2x + 2, c2inner, "cpufreq:", d->cpufreq_driver);
     if (d->epp >= 0 && r < box_bot) {
-        snprintf(buf, sizeof(buf), "%d (0=perf, 255=eff)", d->epp);
+        snprintf(buf, sizeof(buf), "%d (0=perf, %d=eff)", d->epp, d->epp_max > 0 ? d->epp_max : 255);
         print_val(r++, c2x + 2, c2inner, "EPP:", buf);
     }
     if (d->acline >= 0 && r < box_bot)
@@ -2480,9 +2539,12 @@ int run_check(FILE *o) {
     else chk(o, "WARN", "no power daemon running: the frequency will not follow load",
             "sysrc powerd_enable=YES && service powerd start   (or pkg install powerdxx)");
 
-    int fd = open("/dev/pci", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) { close(fd); chk(o, " OK ", "/dev/pci readable: PCI/PCIe enumeration", NULL); }
-    else chk(o, "WARN", "/dev/pci not readable: falling back to pciconf(8)", "check the devfs rules for /dev/pci");
+    if (g_pci_rw_fd >= 0) chk(o, " OK ", "/dev/pci open read-write: PCI enumeration and PCIe/ASPM link status", NULL);
+    else {
+        int fd = open("/dev/pci", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) { close(fd); chk(o, "WARN", "/dev/pci is read-only here: device count works, PCIe/ASPM shows N/A (root-only: /dev/pci is root:wheel 0644 and PCIOCREAD needs a write open)", "install the setuid binary (sudo make install); securelevel must be -1 or 0"); }
+        else chk(o, "WARN", "/dev/pci not readable: falling back to pciconf(8)", "check the devfs rules for /dev/pci");
+    }
 
     if (!chk_exec("/usr/sbin/pciconf")) chk(o, "WARN", "/usr/sbin/pciconf missing: GPU names unavailable", "it is part of the FreeBSD base system");
     if (!chk_exec("/usr/sbin/swapinfo")) chk(o, "WARN", "/usr/sbin/swapinfo missing: swap shows 0", "it is part of the FreeBSD base system");
@@ -2603,6 +2665,11 @@ int main(int argc, char **argv) {
         exit(1);
     }
     free(term);
+
+    /* /dev/pci must be opened O_RDWR for PCIOCREAD (PCIe link status); it is
+     * root-only that way, so take it now and keep it after the drop. Failure
+     * is normal for a non-root, non-setuid run: PCIe detail shows N/A. */
+    g_pci_rw_fd = open("/dev/pci", O_RDWR | O_CLOEXEC);
 
 #if MONBSD_X86
     /* Acquire the privileged device fd while still euid root. Credentials are

@@ -120,6 +120,37 @@ static int errno_to_exit(int e) {
 }
 
 /*
+ * The kernel states the scale of an "epp" node in its description: FreeBSD
+ * 14.x/15.0 hwpstate_intel says "(range from 0, most performant, through 100,
+ * most efficient)" and takes percentages; main says "through 255" and takes the
+ * raw register value; hwpstate_amd (main only) says "to 255". The description
+ * is read through sysctl.oiddescr (CTL_SYSCTL/CTL_SYSCTL_OIDDESCR, the same
+ * path sysctl -d uses). Returns the upper bound, or -1 if it cannot be read.
+ */
+static int epp_range_max(const char *node) {
+    int mib[CTL_MAXNAME + 2], name[CTL_MAXNAME];
+    size_t nlen = CTL_MAXNAME, dsz;
+    char descr[256];
+    const char *p;
+
+    if (sysctlnametomib(node, name, &nlen) != 0 || nlen == 0 || nlen > CTL_MAXNAME) return -1;
+    mib[0] = CTL_SYSCTL;
+    mib[1] = CTL_SYSCTL_OIDDESCR;
+    memcpy(mib + 2, name, nlen * sizeof(int));
+    dsz = sizeof(descr) - 1;
+    memset(descr, 0, sizeof(descr));
+    if (sysctl(mib, (u_int)(nlen + 2), descr, &dsz, NULL, 0) != 0) return -1;
+    descr[sizeof(descr) - 1] = '\0';
+    p = strstr(descr, "through ");
+    if (p != NULL) p += 8;
+    else if ((p = strstr(descr, " to ")) != NULL) p += 4;
+    else return -1;
+    if (*p < '0' || *p > '9') return -1;
+    long v = strtol(p, NULL, 10);
+    return (v == 100 || v == 255) ? (int)v : -1;
+}
+
+/*
  * Energy/performance preference on every CPU. The node is per CPU
  * (dev.hwpstate_intel.N.epp / dev.hwpstate_amd.N.epp, N = CPU unit): both
  * drivers keep a request register per CPU, so each must be written. The
@@ -142,6 +173,16 @@ static int do_epp(long value, int *nwritten) {
     if (strncmp(drv, "hwpstate_intel", 14) == 0) base = "dev.hwpstate_intel";
     else if (strncmp(drv, "hwpstate_amd", 12) == 0) base = "dev.hwpstate_amd";
     else return EX_UNAVAILABLE;
+
+    /* Refuse a value outside the scale this kernel states (100 on releases,
+     * 255 on main) instead of letting an EINVAL come back from every CPU. If
+     * the kernel does not say, let it judge. */
+    {
+        char first[64];
+        snprintf(first, sizeof(first), "%s.0.epp", base);
+        int mx = epp_range_max(first);
+        if (mx > 0 && value > mx) return EX_USAGE;
+    }
 
     /* kern.smp.maxid bounds the unit range, so a gap (a CPU whose hwpstate
      * unit is missing) is skipped instead of silently ending the fan-out;

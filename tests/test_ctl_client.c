@@ -67,6 +67,15 @@ int main(void) {
     d.epp = 64;  ctl_cycle_epp(&d); CHECK(last_call_is("epp 128"), "EPP 64 -> 128");
     d.epp = 255; ctl_cycle_epp(&d); CHECK(last_call_is("epp 0"), "EPP 255 wraps to 0");
     d.epp = 0;   ctl_cycle_epp(&d); CHECK(last_call_is("epp 64"), "EPP 0 -> 64");
+    /* percent scale (FreeBSD 14.x / 15.0): presets 0, 25, 50, 100 */
+    d.epp_max = 100;
+    d.epp = 0;   ctl_cycle_epp(&d); CHECK(last_call_is("epp 25"), "percent scale: 0 -> 25");
+    d.epp = 25;  ctl_cycle_epp(&d); CHECK(last_call_is("epp 50"), "percent scale: 25 -> 50");
+    d.epp = 50;  ctl_cycle_epp(&d); CHECK(last_call_is("epp 100"), "percent scale: 50 -> 100");
+    d.epp = 100; ctl_cycle_epp(&d); CHECK(last_call_is("epp 0"), "percent scale: 100 wraps to 0");
+    d.epp_max = 255;
+    d.epp = 128; ctl_cycle_epp(&d); CHECK(last_call_is("epp 255"), "raw scale: 128 -> 255");
+    d.epp_max = 0;                          /* unknown: the raw presets, as before */
     int before = ncalls();
     d.epp = -1;  ctl_cycle_epp(&d);
     CHECK(ncalls() == before && strstr(g_ctl_msg, "not available"), "no EPP: helper not called");

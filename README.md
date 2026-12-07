@@ -16,7 +16,7 @@
 - **FreeBSD:** Developed and tested on FreeBSD.
 - **FreeBSD release:** FreeBSD 14.0 or later is required because startup uses `clearenv(3)`.
 - **Architecture:** MSR live frequency (APERF/MPERF) requires **amd64 or i386**. Every other probe is architecture-neutral; other architectures build and run with reduced telemetry.
-- **Permissions:** Everything except MSR live frequency works as an ordinary user, including PCI enumeration (`/dev/pci` is opened read-only). For the MSR path, `monbsd` opens `/dev/cpuctl0` at startup; install it setuid root (`make install`) or run it with `sudo`. Privileges are permanently dropped before the UI starts; only the pre-opened, close-on-exec descriptor is retained.
+- **Permissions:** Everything except MSR live frequency works as an ordinary user, including PCI device counting. PCIe/ASPM link detail needs a read-write `/dev/pci` (root:wheel 0644; the kernel answers `EPERM` to config reads on a read-only descriptor) and shows `N/A (needs root)` without it. For the MSR and PCIe paths, `monbsd` opens `/dev/cpuctl0` at startup; install it setuid root (`make install`) or run it with `sudo`. Privileges are permanently dropped before the UI starts; only the pre-opened, close-on-exec descriptor is retained.
 - **Kernel modules (all optional):** `coretemp` (Intel) or `amdtemp` (AMD) provide `dev.cpu.N.temperature`; `cpuctl` enables the MSR path; `i915kms` / `amdgpu` from drm-kmod provide GPU state. Add e.g. `coretemp_load="YES"` to `/boot/loader.conf`.
 
 Without `/dev/cpuctl0` access, `monbsd` still runs:
@@ -25,7 +25,8 @@ Without `/dev/cpuctl0` access, `monbsd` still runs:
 |-------|------------------------|
 | CPU temperature | `dev.cpu.N.temperature` (unaffected), else ACPI thermal zone, else `N/A` |
 | Live frequency | `dev.cpu.0.freq` |
-| PCI / PCIe | unaffected (`/dev/pci`) |
+| PCI devices | unaffected (`/dev/pci`, read-only) |
+| PCIe links / ASPM | `N/A (needs root)` unless run through the setuid install |
 | Everything else | unchanged |
 
 ### Dependency checklist
@@ -81,9 +82,9 @@ Press `q` (or `Q`, Ctrl+C) to exit. The terminal must be at least 80x24; smaller
 - **"Ports" count:** packages whose `pkg` repository name is exactly `local` are counted as ports-tree installs. Packages built by poudriere/synth carry the builder's repository name and are not counted. `pkg` data refreshes about every 60 seconds; a failed query keeps the last known value, showing `N/A` until a query succeeds.
 - **Power daemons:** `powerd`, `powerd++` and `powerdxx` are detected by an exact-name process scan via the `kern.proc` sysctl. (The `sysutils/powerdxx` port installs the binary as `powerd++` and symlinks `powerdxx` to it; started from its rc script the process appears as `powerd++`; only a manual `powerdxx` invocation shows that name.) Non-root runs need the default `security.bsd.see_other_uids=1` setting to see root-owned daemons. Under `hwpstate_intel` (Intel Speed Shift) and AMD CPPC the hardware picks the frequency and no `freq_levels` exist; monbsd shows the driver and EPP instead. (AMD in Cool'n'Quiet P-state mode has levels and works with powerd as usual.)
 - **Thermals:** "State" compares the hottest ACPI thermal zone with its own trip points; "TCC tripped" is the sticky `dev.cpu.0.coretemp.throttle_log` flag.
-- **PCI / PCIe:** counts come from `PCIOCGETCONF` on `/dev/pci` (all PCI domains); "PCIe Links" shows functions with a PCI Express capability and how many have ASPM enabled. If `/dev/pci` cannot be queried, `pciconf -l` is used and the PCIe row is omitted.
+- **PCI / PCIe:** counts come from `PCIOCGETCONF` on `/dev/pci` (all PCI domains); "PCIe Links" shows functions with a PCI Express capability and how many have ASPM enabled. `PCIOCREAD` (needed for the PCIe link state) is refused on a read-only descriptor, so monbsd opens `/dev/pci` read-write at startup while root and keeps that descriptor after dropping privileges (the same model as `/dev/cpuctl0`); without it the PCIe row shows `N/A (needs root)`. If `/dev/pci` cannot be queried at all, `pciconf -l` supplies the count.
 - **GPU telemetry:** The program enumerates GPUs from `pciconf -lv`. NVIDIA devices get temperature, utilization, and VRAM data through `nvidia-smi` when available. Intel GPUs report requested/actual/maximum frequency and the throttle flag from drm-kmod's linuxkpi sysfs sysctls (`sys.class.drm.cardN.*`), matched to the PCI device through `dev.drmn.N.%parent`; with no KMS driver loaded the row says so. AMD GPUs currently show model and driver state only.
-- **Control (optional):** monbsd itself never writes sysctls. With the helper that `sudo make install` installs (mode 4750 root:wheel), `e` steps the energy/performance preference through 0/64/128/255 on all CPUs (Intel HWP or AMD CPPC) and `x` steps the deepest allowed C-state. The helper accepts only four verbs (`epp`, `cx`, `freq`, `powerd`), runs one at a time (`/var/run/monbsd-ctl.lock`), validates every argument and logs each request to syslog. Changes are runtime-only; persist them in `sysctl.conf`/`loader.conf`. See `docs/CONTROL-DESIGN.md`.
+- **Control (optional):** monbsd itself never writes sysctls. With the helper that `sudo make install` installs (mode 4750 root:wheel), `e` steps the energy/performance preference through four presets (0, 1/4, 1/2, full) on all CPUs, in the scale the running kernel states for the node: 0-100 on FreeBSD 14.x and 15.0 (Intel HWP; no AMD EPP node there), 0-255 on `main` (Intel HWP and AMD CPPC) and `x` steps the deepest allowed C-state. The helper accepts only four verbs (`epp`, `cx`, `freq`, `powerd`), runs one at a time (`/var/run/monbsd-ctl.lock`), validates every argument and logs each request to syslog. Changes are runtime-only; persist them in `sysctl.conf`/`loader.conf`. See `docs/CONTROL-DESIGN.md`.
 
 ## Development
 

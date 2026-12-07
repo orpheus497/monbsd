@@ -19,7 +19,7 @@
 #undef main
 
 int main(void) {
-    int fd = open("/dev/pci", O_RDONLY);
+    int fd = open("/dev/pci", getuid() == 0 ? O_RDWR : O_RDONLY);   /* PCIOCREAD needs a write open (pci_user.c) */
     if (fd < 0) {
         fprintf(stderr, "SKIP: /dev/pci unavailable: %s\n", strerror(errno));
         return 77;

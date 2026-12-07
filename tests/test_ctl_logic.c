@@ -67,8 +67,17 @@ struct group *getgrnam(const char *name) {
     g.gr_gid = deny_group ? (gid_t)4000000000u : getgid();
     return &g;
 }
+static const char *g_descr = "";        /* description the fake kernel gives for any epp node */
+int sysctlnametomib(const char *name, int *mib, size_t *len) {
+    (void)name; mib[0] = 1; mib[1] = 2; mib[2] = 3; *len = 3; return 0;
+}
 int sysctl(const int *mib, unsigned len, void *oldp, size_t *oldlenp, const void *newp, size_t newlen) {
-    (void)mib; (void)len; (void)oldp; (void)newp; (void)newlen;
+    (void)len; (void)newp; (void)newlen;
+    if (mib[0] == CTL_SYSCTL && mib[1] == CTL_SYSCTL_OIDDESCR && oldp != NULL) {
+        size_t n = strlen(g_descr) + 1;
+        if (*oldlenp < n) { errno = ENOMEM; return -1; }
+        memcpy(oldp, g_descr, n); *oldlenp = n; return 0;
+    }
     *oldlenp = 0;
     return 0;
 }
@@ -119,6 +128,25 @@ int main(void) {
     add_s("dev.cpu.0.freq_driver", "hwpstate_amd0");
     add_w("dev.hwpstate_amd.0.epp", 0);
     CHECK(do_epp(0, &n) == EX_OK && n == 1 && strcmp(wlog[0], "dev.hwpstate_amd.0.epp=0") == 0, "AMD CPPC EPP");
+
+    /* ---- EPP scale: the kernel's own description decides the upper bound ---- */
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_w("dev.hwpstate_intel.0.epp", 0);
+    g_descr = "Efficiency/Performance Preference (range from 0, most performant, through 100, most efficient)";
+    CHECK(do_epp(128, &n) == EX_USAGE && nwlog == 0, "14.x/15.0 scale (0-100): 128 refused, nothing written");
+    CHECK(do_epp(100, &n) == EX_OK && nwlog == 1, "14.x/15.0 scale: 100 accepted");
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_w("dev.hwpstate_intel.0.epp", 0);
+    g_descr = "Efficiency/Performance Preference (range from 0, most performant, through 255, most efficient)";
+    CHECK(do_epp(128, &n) == EX_OK && nwlog == 1, "main scale (0-255): 128 accepted");
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_amd0");
+    add_w("dev.hwpstate_amd.0.epp", 0);
+    g_descr = "Efficiency/Performance Preference (from 0, most performant, to 255, most efficient)";
+    CHECK(do_epp(255, &n) == EX_OK && nwlog == 1, "AMD CPPC description (\"to 255\") understood");
+    g_descr = "";
 
     /* ---- EPP: AMD Cool'n'Quiet (no epp node) -> unavailable, no write ---- */
     reset();

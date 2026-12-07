@@ -123,6 +123,12 @@ int main(void) {
      * restart must discard that page, not add it twice */
     CHECK(pcie == 3 + (NDEV - 5) && aspm == 2 + (NDEV - 5), "PCIe/ASPM counts not doubled by the restart");
 
+    /* pci_scan() with the read-write descriptor held reports PCIe detail */
+    g_pci_rw_fd = 0; fake_ndev = NDEV;
+    n = pci_scan(&pcie, &aspm);
+    CHECK(n == NDEV && pcie == 3 + (NDEV - 5), "pci_scan uses the retained read-write descriptor");
+    g_pci_rw_fd = -1;
+
     /* empty bus */
     fake_ndev = 0;
     n = pci_scan_fd(0, &pcie, &aspm);
