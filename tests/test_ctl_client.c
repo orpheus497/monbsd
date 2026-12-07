@@ -105,8 +105,11 @@ int main(void) {
     CHECK(ncalls() == before && strstr(g_ctl_msg, "no power daemon"), "no daemon: helper not called");
     d.powerd_running = d.powerdxx_running = 1; ctl_cycle_powerd(&d);
     CHECK(ncalls() == before && strstr(g_ctl_msg, "both"), "both daemons: helper not called");
-    d.powerd_running = 1; d.powerdxx_running = 0; d.powerd_pid = 321;   /* mode read fails here -> assume hiadaptive */
-    ctl_cycle_powerd(&d); CHECK(last_call_is("powerd max") || last_call_is("powerd adaptive"), "powerd verb sent with a known mode");
+    d.powerd_running = 1; d.powerdxx_running = 0; d.powerd_pid = 321;   /* argv unreadable in this test */
+    ctl_cycle_powerd(&d);
+    CHECK(last_call_is("powerd adaptive"), "unreadable mode: cycle starts at its first entry");
+    CHECK(strstr(g_ctl_msg, "was unknown"), "unreadable mode is stated, not guessed");
+    CHECK(d.powerd_pid == 0 && g_pd_rescan == 1, "pid invalidated and rescan forced after a restart");
 
     /* freq stepping */
     {

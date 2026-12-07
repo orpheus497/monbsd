@@ -11,9 +11,18 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <grp.h>
+#include <signal.h>
+#include <sys/stat.h>
 
 #define PD_STOP_SECS 1
 #define PD_START_SECS 1
+/* Declared above with the platform's own prototype; the helper's call is redirected
+ * to a differently named fake, so the test compiles whatever setgroups() takes
+ * (size_t on glibc, int on FreeBSD). */
+static int fake_setgroups(long n, const void *g);
+#define setgroups(n, g) fake_setgroups((long)(n), (const void *)(g))
 #define main ctl_main
 #include "../src/monbsd-ctl.c"
 #undef main
@@ -123,16 +132,22 @@ int kill(pid_t pid, int sig) {
 int nanosleep(const struct timespec *a, struct timespec *b) { (void)a; (void)b; usleep(5000); return 0; }
 
 /* Child-side interposition: record instead of exec / changing credentials. */
-int setgroups(size_t n, const gid_t *g) { (void)n; (void)g; return 0; }
+static int fake_setgroups(long n, const void *g) { (void)n; (void)g; return 0; }
 int setgid(gid_t g) { return g == 0 ? 0 : -1; }
 int setuid(uid_t u) { return u == 0 ? 0 : -1; }
 int execv(const char *path, char *const argv[]) {
     FILE *f = fopen(EXLOG, "a");
     if (f) {
         char cwd[8] = ""; if (getcwd(cwd, sizeof(cwd)) == NULL) cwd[0] = 0;
+        mode_t um = umask(0); umask(um);
+        int ign = 0, sigs[] = {SIGINT, SIGHUP, SIGTERM, SIGQUIT, SIGPIPE};
+        for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+            struct sigaction sa;
+            if (sigaction(sigs[i], NULL, &sa) == 0 && sa.sa_handler == SIG_IGN) ign++;
+        }
         fprintf(f, "%s|", path);
         for (int i = 0; argv[i]; i++) fprintf(f, "%s%s", i ? " " : "", argv[i]);
-        fprintf(f, "|cwd=%s\n", cwd);
+        fprintf(f, "|cwd=%s|um=%03o|ign=%d\n", cwd, (unsigned)um, ign);
         fclose(f);
     }
     _exit(0);
@@ -149,6 +164,11 @@ static int has_line(int n, const char *want) {
 }
 
 int main(void) {
+    /* Emulate main(): the helper runs with umask 077 and these signals ignored;
+     * the daemon it starts must get rc's umask and default signals. */
+    umask(077);
+    signal(SIGINT, SIG_IGN); signal(SIGHUP, SIG_IGN); signal(SIGTERM, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN); signal(SIGPIPE, SIG_IGN);
     if (getcwd(exlog, sizeof(exlog) - 24) == NULL) return 1;
     strcat(exlog, "/monbsd_exec.log");
     /* ---- mode validation ---- */
@@ -199,14 +219,14 @@ int main(void) {
     CHECK(do_powerd("max") == EX_OK, "restart succeeds");
     CHECK(term_sent[0] == 1 && kill9 == 0, "exactly one SIGTERM, never SIGKILL");
     CHECK(exec_lines() == 1, "one exec");
-    CHECK(has_line(0, "/usr/sbin/powerd|powerd -n adaptive -p 100 -a max -b max|cwd=/"),
+    CHECK(has_line(0, "/usr/sbin/powerd|powerd -n adaptive -p 100 -a max -b max|cwd=/|um=022|ign=0"),
           "original options kept, mode appended last, cwd /");
 
     /* ---- powerd++ keeps its own long options and its own path ---- */
     reset(); seen_execs = 0;
     add(321, "powerd++", 0, (uint64_t)NODEV, "/usr/local/sbin/powerd++", ARGS("powerd++\0--ac=min\0-P\0/var/run/x.pid"));
     CHECK(do_powerd("hiadaptive") == EX_OK, "powerd++ restart succeeds");
-    CHECK(has_line(0, "/usr/local/sbin/powerd++|powerd++ --ac=min -P /var/run/x.pid -a hiadaptive -b hiadaptive|cwd=/"),
+    CHECK(has_line(0, "/usr/local/sbin/powerd++|powerd++ --ac=min -P /var/run/x.pid -a hiadaptive -b hiadaptive|cwd=/|um=022|ign=0"),
           "powerd++ basename and options reused");
 
     /* ---- daemon that ignores SIGTERM: no escalation, nothing started ---- */
@@ -216,15 +236,19 @@ int main(void) {
 
     /* ---- new daemon fails to come up: rollback with the ORIGINAL args ---- */
     reset(); seen_execs = 0; GOOD; ok_from = 99;
-    CHECK(do_powerd("max") == EX_OSERR, "start and rollback both fail -> EX_OSERR");
+    {
+        double t0 = mono_now();
+        CHECK(do_powerd("max") == EX_OSERR, "start and rollback both fail -> EX_OSERR");
+        CHECK(mono_now() - t0 < 2.0 * PD_START_SECS + 1.0, "start and rollback each stay within one shared deadline");
+    }
     CHECK(exec_lines() == 2, "two exec attempts (new, then rollback)");
-    CHECK(has_line(0, "/usr/sbin/powerd|powerd -n adaptive -p 100 -a max -b max|cwd=/"), "first attempt has the new mode");
-    CHECK(has_line(1, "/usr/sbin/powerd|powerd -n adaptive -p 100|cwd=/"), "rollback uses the original arguments unchanged");
+    CHECK(has_line(0, "/usr/sbin/powerd|powerd -n adaptive -p 100 -a max -b max|cwd=/|um=022|ign=0"), "first attempt has the new mode");
+    CHECK(has_line(1, "/usr/sbin/powerd|powerd -n adaptive -p 100|cwd=/|um=022|ign=0"), "rollback uses the original arguments unchanged");
 
     /* ---- first start fails, rollback works: temporary failure, daemon is back ---- */
     reset(); seen_execs = 0; GOOD; ok_from = 2;
     CHECK(do_powerd("max") == EX_TEMPFAIL, "failed start, successful rollback -> temporary failure");
-    CHECK(exec_lines() == 2 && has_line(1, "/usr/sbin/powerd|powerd -n adaptive -p 100|cwd=/"),
+    CHECK(exec_lines() == 2 && has_line(1, "/usr/sbin/powerd|powerd -n adaptive -p 100|cwd=/|um=022|ign=0"),
           "rollback restarted the original configuration");
 
     /* ---- freq: pin only to a listed level, only without a power daemon ---- */
@@ -252,6 +276,12 @@ int main(void) {
     reset(); seen_execs = 0; fl_levels = "3600/45000 2800/30000";
     add(500, "powerd++", 1001, (uint64_t)NODEV, "/tmp/x", ARGS("x"));
     CHECK(do_freq(2800) == EX_CONFIG, "even a look-alike counts (fail closed)");
+    {   /* a levels string longer than the buffer is "too long", not "absent" */
+        static char big[5000]; size_t o = 0;
+        while (o + 12 < sizeof(big) - 1) o += (size_t)snprintf(big + o, sizeof(big) - o, "3600/45000 ");
+        reset(); seen_execs = 0; fl_levels = big;
+        CHECK(do_freq(3600) == EX_TEMPFAIL && nfreq_writes == 0, "oversized levels list: temporary failure, not unavailable");
+    }
     reset(); seen_execs = 0; fl_levels = "3600/45000 2800/30000"; scan_fail = 1;
     CHECK(do_freq(2800) == EX_TEMPFAIL && nfreq_writes == 0, "process table unreadable: fail closed, nothing written");
     reset(); seen_execs = 0; fl_levels = "3600/45000 2800/30000"; fl_writable = 0;

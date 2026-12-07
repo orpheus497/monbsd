@@ -14,7 +14,7 @@
 #include "../src/monbsd-ctl.c"
 #undef main
 
-struct node { const char *name; const char *sval; int writable; int werr; };
+struct node { const char *name; const char *sval; int writable; int werr; int isint; int ival; };
 static struct node table[64];
 static int ntable;
 static char wlog[64][64];     /* "name=value" of every write, in order */
@@ -22,6 +22,7 @@ static int nwlog;
 
 static void reset(void) { ntable = 0; nwlog = 0; memset(table, 0, sizeof(table)); }
 static void add_s(const char *n, const char *v) { table[ntable].name = n; table[ntable++].sval = v; }
+static void add_i(const char *n, int v) { table[ntable].name = n; table[ntable].isint = 1; table[ntable++].ival = v; }
 static void add_w(const char *n, int werr) { table[ntable].name = n; table[ntable].writable = 1; table[ntable++].werr = werr; }
 
 int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, const void *newp, size_t newlen) {
@@ -35,6 +36,11 @@ int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, const void *newp
                 else snprintf(wlog[nwlog], 64, "%s=%.*s", name, (int)newlen, (const char *)newp);
                 nwlog++;
             }
+            return 0;
+        }
+        if (table[i].isint && oldp) {
+            if (*oldlenp < sizeof(int)) { errno = ENOMEM; return -1; }
+            memcpy(oldp, &table[i].ival, sizeof(int)); *oldlenp = sizeof(int);
             return 0;
         }
         if (table[i].sval && oldp) {
@@ -125,6 +131,25 @@ int main(void) {
     add_w("dev.hwpstate_intel.0.epp", 0);
     add_w("dev.hwpstate_intel.1.epp", EIO);
     CHECK(do_epp(64, &n) == EX_TEMPFAIL && n == 1, "mid-way failure is reported with count");
+
+    /* ---- EPP: a missing unit in the middle is skipped, and a shortfall is reported ---- */
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_i("kern.smp.maxid", 3); add_i("kern.smp.cpus", 4);
+    add_w("dev.hwpstate_intel.0.epp", 0); add_w("dev.hwpstate_intel.1.epp", 0);
+    add_w("dev.hwpstate_intel.3.epp", 0);                       /* unit 2 missing */
+    CHECK(do_epp(64, &n) == EX_TEMPFAIL && n == 3 && strcmp(wlog[2], "dev.hwpstate_intel.3.epp=64") == 0,
+          "gap skipped, units after it still written, shortfall reported");
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_i("kern.smp.maxid", 1); add_i("kern.smp.cpus", 2);
+    add_w("dev.hwpstate_intel.0.epp", 0); add_w("dev.hwpstate_intel.1.epp", 0);
+    CHECK(do_epp(64, &n) == EX_OK && n == 2, "every running CPU written -> ok");
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_w("dev.hwpstate_intel.0.epp", 0); add_w("dev.hwpstate_intel.1.epp", 0);
+    add_w("dev.hwpstate_intel.3.epp", 0);
+    CHECK(do_epp(64, &n) == EX_OK && n == 2, "kernel gives no CPU count: old behaviour, stop at first gap");
 
     /* ---- Cx: string written exactly, never with trailing junk ---- */
     reset();

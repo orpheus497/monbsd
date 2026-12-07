@@ -199,7 +199,7 @@ struct mon_data {
     int bat_life;
     char bat_state[32];
     int has_battery;
-    char freq_levels[1024];
+    char freq_levels[4096];
 
     struct gpu_data gpus[MAX_GPUS];
     int gpu_count;
@@ -332,15 +332,25 @@ int direct_cpu_cores() {
 
 /*
  * sysctl(8) temperature nodes of type "IK" hold deci-Kelvin (acpi_thermal(4),
- * coretemp(4), amdtemp(4) all use TZ_ZEROC = 2732). Returns degrees Celsius,
- * or -1.0 if the node is missing or the value is implausible.
+ * coretemp(4), amdtemp(4) all use TZ_ZEROC = 2732). ik_node() returns 0 if
+ * the node is missing, else 1 with *celsius in degrees (or -1.0 if the value
+ * is implausible); read_ik_sysctl() folds both "missing" and "implausible"
+ * into -1.0.
  */
-static double read_ik_sysctl(const char *name) {
+static int ik_node(const char *name, double *celsius) {
     int v;
     size_t sz = sizeof(v);
-    if (sysctlbyname(name, &v, &sz, NULL, 0) != 0 || sz != sizeof(v)) return -1.0;
+    *celsius = -1.0;
+    if (sysctlbyname(name, &v, &sz, NULL, 0) != 0 || sz != sizeof(v)) return 0;
     double c = (v - 2732) / 10.0;
-    return (c > 0.0 && c < 200.0) ? c : -1.0;
+    if (c > 0.0 && c < 200.0) *celsius = c;
+    return 1;                           /* the node exists, even if its value is implausible */
+}
+
+static double read_ik_sysctl(const char *name) {
+    double c;
+    (void)ik_node(name, &c);
+    return c;
 }
 
 /*
@@ -399,8 +409,9 @@ static void read_thermal_zone(struct mon_data *d) {
     d->tz_temp = d->tz_psv = d->tz_hot = d->tz_crt = -1.0;
     for (int z = 0; z < 16; z++) {
         snprintf(name, sizeof(name), "hw.acpi.thermal.tz%d.temperature", z);
-        double t = read_ik_sysctl(name);
-        if (t < 0) break;
+        double t;
+        if (!ik_node(name, &t)) break;      /* zones are consecutive: no node, no more zones */
+        if (t < 0) continue;                /* implausible reading: skip this zone only */
         if (t > d->tz_temp) { d->tz_temp = t; best = z; }
     }
     if (best < 0) return;
@@ -889,6 +900,7 @@ static void read_cpufreq_policy(struct mon_data *d) {
 #ifndef MONBSD_CTL_PATH
 #define MONBSD_CTL_PATH "/usr/local/libexec/monbsd-ctl"
 #endif
+static int g_pd_rescan = 0;                /* force the power-daemon scan on the next tick */
 static char g_ctl_msg[96];
 static unsigned int g_ctl_msg_until = 0;   /* tick_count at which the message expires */
 
@@ -978,7 +990,7 @@ static void ctl_cycle_cx(struct mon_data *d) {
  * 'p': cycle the power daemon's AC/battery mode. powerd(8) and powerd++ read
  * the mode only from their command line, so the helper restarts the daemon
  * (which can take several seconds; the helper bounds itself at ~10 s, so
- * allow 12 s before giving up on it). The current AC mode is read from the
+ * allow 14 s before giving up on it). The current AC mode is read from the
  * daemon's own arguments (kern.proc.args, readable unprivileged): the last
  * "-a X" / "-aX" / "--ac X" / "--ac=X" wins; with none given both daemons
  * default to hiadaptive on AC.
@@ -1023,11 +1035,17 @@ static void ctl_cycle_powerd(struct mon_data *d) {
         return;
     }
     int cur = powerd_ac_mode(d->powerd_pid);
-    if (cur < 0) cur = 1;
-    const char *next = pd_modes[(cur + 1) % 4];
-    char what[48];
-    snprintf(what, sizeof(what), "powerd mode %s", next);
-    ctl_report(what, run_ctl_t("powerd", next, 120));
+    /* Argv unreadable (e.g. security.bsd.see_other_uids=0): do not guess the
+     * current mode, say so and start the cycle at its first entry. */
+    const char *next = pd_modes[cur < 0 ? 0 : (cur + 1) % 4];
+    char what[64];
+    snprintf(what, sizeof(what), cur < 0 ? "powerd mode %s (was unknown)" : "powerd mode %s", next);
+    int rc = run_ctl_t("powerd", next, 140);
+    ctl_report(what, rc);
+    /* The daemon has a new pid now (or none): rescan on the next tick so the
+     * following press reads the live process, not the dead one. */
+    d->powerd_pid = 0;
+    g_pd_rescan = 1;
 }
 
 /*
@@ -1319,7 +1337,8 @@ void gather_data(struct mon_data *d) {
     static int cached_powerdxx = 0;
     static pid_t cached_pdpid = 0;
 
-    if (tick_count % 20 == 0) {
+    if (tick_count % 20 == 0 || g_pd_rescan) {
+        g_pd_rescan = 0;
         /* Name-exact process scan via the kern.proc sysctl: unprivileged
          * under the default security.bsd.see_other_uids=1, immune to pidfile
          * permissions and PID recycling, and matches only "powerd",

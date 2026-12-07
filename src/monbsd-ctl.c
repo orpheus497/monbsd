@@ -29,7 +29,8 @@
  *
  * Exit status (sysexits.h): 0 ok; 64 usage / invalid argument; 69 the
  * knob (or a running power daemon) does not exist; 75 transient failure (a
- * later CPU rejected a write; a daemon did not stop or start in time); 77
+ * later CPU rejected a write or an expected CPU unit is missing; a daemon did
+ * not stop or start in time); 77
  * not permitted; 71 powerd restart and rollback both failed (no daemon is
  * running); 78 the daemon cannot be restarted safely (several found,
  * or attached to a terminal; for freq: a power daemon is running).
@@ -124,7 +125,7 @@ static int errno_to_exit(int e) {
  * owning driver is taken from dev.cpu.0.freq_driver, never from the caller.
  * hwpstate_amd publishes "epp" only when CPPC is in use (hwpstate_amd.c,
  * HWPFL_USE_CPPC); without it the first lookup fails with ENOENT and the
- * result is EX_UNAVAILABLE. Stops at the first missing unit.
+ * result is EX_UNAVAILABLE.
  */
 static int do_epp(long value, int *nwritten) {
     char drv[32], name[64];
@@ -141,15 +142,30 @@ static int do_epp(long value, int *nwritten) {
     else if (strncmp(drv, "hwpstate_amd", 12) == 0) base = "dev.hwpstate_amd";
     else return EX_UNAVAILABLE;
 
-    for (int n = 0; n < MAX_CPU_UNITS; n++) {
+    /* kern.smp.maxid bounds the unit range, so a gap (a CPU whose hwpstate
+     * unit is missing) is skipped instead of silently ending the fan-out;
+     * kern.smp.cpus then tells whether every running CPU was written. If the
+     * kernel does not say, fall back to stopping at the first missing unit. */
+    int maxid = -1, cpus = -1;
+    size_t isz = sizeof(maxid);
+    if (sysctlbyname("kern.smp.maxid", &maxid, &isz, NULL, 0) != 0 || isz != sizeof(maxid)) maxid = -1;
+    isz = sizeof(cpus);
+    if (sysctlbyname("kern.smp.cpus", &cpus, &isz, NULL, 0) != 0 || isz != sizeof(cpus)) cpus = -1;
+    int limit = (maxid >= 0 && maxid < MAX_CPU_UNITS) ? maxid + 1 : MAX_CPU_UNITS;
+
+    for (int n = 0; n < limit; n++) {
         if (snprintf(name, sizeof(name), "%s.%d.epp", base, n) >= (int)sizeof(name))
             return EX_SOFTWARE;
         if (sysctlbyname(name, NULL, NULL, &v, sizeof(v)) != 0) {
-            if (errno == ENOENT && n > 0) break;      /* past the last CPU */
+            if (errno == ENOENT && n > 0) {
+                if (maxid < 0) break;                     /* past the last CPU */
+                continue;                                 /* gap: keep going */
+            }
             return errno_to_exit(errno);
         }
         (*nwritten)++;
     }
+    if (cpus > 0 && *nwritten < cpus) return EX_TEMPFAIL;  /* partial: say so */
     return EX_OK;
 }
 
@@ -304,45 +320,58 @@ static int pd_wait_gone(pid_t pid, int secs) {
     return -1;
 }
 
+/* Seconds on the monotonic clock. */
+static double mono_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
 /*
  * Starts the daemon as rc would: root credentials, "/" as cwd, stdio on
- * /dev/null, default SIGPIPE. Both daemons fork into the background
- * themselves (daemon(3)), so the child we fork is the intermediate process
- * and exits at once with 0 on success; a foreground-capable option that keeps
- * it alive is tolerated (we stop waiting after PD_START_SECS and verify by
- * scan instead).
+ * /dev/null, default signals, umask 022. Both daemons fork into the
+ * background themselves (daemon(3)), so the child we fork is the intermediate
+ * process and exits at once with 0 on success; one that stays alive (a
+ * foreground option) is tolerated. The WHOLE start - waiting for the
+ * intermediate process and then for a genuine daemon other than `old` to show
+ * up in the process table - shares one PD_START_SECS deadline, so the worst
+ * case of do_powerd() is PD_STOP_SECS + 2 * PD_START_SECS plus a little
+ * sysctl time. Returns 1 if the daemon is up.
  */
-static int pd_spawn(const char *path, char *const argv[]) {
+static int pd_start(const char *path, char *const argv[], pid_t old) {
     struct timespec ts = {0, 100000000};
+    double deadline = mono_now() + PD_START_SECS;
+    struct pd_found f;
+    int status, reaped = 0;
     pid_t pid = fork();
-    int status;
 
-    if (pid == -1) return -1;
+    if (pid == -1) return 0;
     if (pid == 0) {
         int nul = open("/dev/null", O_RDWR);
         if (nul == -1) _exit(126);
         if (dup2(nul, 0) == -1 || dup2(nul, 1) == -1 || dup2(nul, 2) == -1) _exit(126);
         if (nul > 2) close(nul);
         signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        umask(022);                      /* rc's umask, not the helper's 077 */
         if (setgroups(0, NULL) != 0 || setgid(0) != 0 || setuid(0) != 0) _exit(126);
         if (chdir("/") != 0) _exit(126);
         execv(path, argv);
         _exit(127);
     }
-    for (int i = 0; i < PD_START_SECS * 10; i++) {
-        pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
-        if (w == -1 && errno != EINTR) return -1;
-        nanosleep(&ts, NULL);
-    }
-    return 0;           /* still running: judged by the scan */
-}
-
-/* A genuine daemon other than `old` (0: any) is up within PD_START_SECS. */
-static int pd_up(pid_t old) {
-    struct pd_found f;
-    struct timespec ts = {0, 100000000};
-    for (int i = 0; i < PD_START_SECS * 10; i++) {
+    while (mono_now() < deadline) {
+        if (!reaped) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) {
+                reaped = 1;
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
+            } else if (w == -1 && errno != EINTR) {
+                return 0;
+            }
+        }
         if (pd_find(&f) == PD_OK && f.pid != old) return 1;
         nanosleep(&ts, NULL);
     }
@@ -386,10 +415,10 @@ static int do_powerd(const char *mode) {
         syslog(LOG_WARNING, "powerd pid=%d did not exit after SIGTERM", (int)old);
         return EX_TEMPFAIL;                          /* never escalate to SIGKILL */
     }
-    if (pd_spawn(path, nargv) == 0 && pd_up(old)) return EX_OK;
+    if (pd_start(path, nargv, old)) return EX_OK;
 
     syslog(LOG_WARNING, "powerd did not start with mode %s; restoring original arguments", mode);
-    rc = (pd_spawn(path, oargv) == 0 && pd_up(old)) ? EX_TEMPFAIL : EX_OSERR;
+    rc = pd_start(path, oargv, old) ? EX_TEMPFAIL : EX_OSERR;
     syslog(LOG_WARNING, "powerd rollback %s", rc == EX_TEMPFAIL ? "succeeded" : "FAILED: no power daemon is running");
     return rc;
 }
@@ -436,7 +465,7 @@ static int level_listed(const char *levels, long mhz) {
 }
 
 static int do_freq(long mhz) {
-    char levels[1024];
+    static char levels[4096];
     size_t sz = sizeof(levels);
     int v = (int)mhz, now = 0, r;
     size_t nsz = sizeof(now);
@@ -445,7 +474,8 @@ static int do_freq(long mhz) {
     if (r < 0) return EX_TEMPFAIL;
     if (r > 0) return EX_CONFIG;                          /* it would undo the pin */
     memset(levels, 0, sizeof(levels));
-    if (sysctlbyname("dev.cpu.0.freq_levels", levels, &sz, NULL, 0) != 0) return EX_UNAVAILABLE;
+    if (sysctlbyname("dev.cpu.0.freq_levels", levels, &sz, NULL, 0) != 0)
+        return errno == ENOMEM ? EX_TEMPFAIL : EX_UNAVAILABLE;   /* too long is not "absent" */
     levels[sizeof(levels) - 1] = '\0';
     if (strcmp(levels, "0") == 0 || levels[0] == '\0') return EX_UNAVAILABLE;
     if (!level_listed(levels, mhz)) return EX_USAGE;
@@ -483,6 +513,14 @@ int main(int argc, char **argv) {
     closefrom(3);
     umask(077);
     signal(SIGPIPE, SIG_IGN);
+    /* The helper shares monbsd's terminal and process group. A Ctrl+C, a
+     * closed terminal or a group kill must not stop it halfway through
+     * restarting powerd; only SIGKILL (monbsd's timeout) can. pd_spawn()
+     * restores the default dispositions for the daemon it starts. */
+    signal(SIGINT, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
     if (clearenv() != 0) return EX_OSERR;
     openlog("monbsd-ctl", LOG_PID, LOG_AUTH);
 

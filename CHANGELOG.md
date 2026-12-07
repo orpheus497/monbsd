@@ -4,6 +4,20 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed (review of the control helper)
+- `monbsd-ctl` ignores SIGINT/SIGHUP/SIGTERM/SIGQUIT so Ctrl+C or a closed terminal
+  cannot kill it between stopping and restarting powerd; the restarted daemon gets default
+  signals and umask 022 instead of the helper's 077.
+- powerd restart: one shared deadline for each start attempt (worst case ~10 s, was up to 16 s);
+  monbsd waits 14 s.
+- `epp`: a missing CPU unit in the middle no longer ends the fan-out; if fewer units than
+  `kern.smp.cpus` were written the helper exits 75 instead of reporting success.
+- `freq`: a levels string over 1 KiB is a temporary failure, not "unavailable" (buffers enlarged).
+- `p` after a restart rescans for the new daemon, and an unreadable current mode is
+  reported ("was unknown") instead of guessed.
+- A thermal zone with an implausible reading no longer hides later zones.
+- `tests/test_ctl_powerd.c` compiles on FreeBSD (`setgroups` prototype differs from glibc).
+
 ### Added (control, phase 3)
 - `monbsd-ctl freq <MHz>` and monbsd key `f`: pins all CPUs to a frequency listed in
   `dev.cpu.0.freq_levels` (the key steps down through the levels, wrapping to the highest).

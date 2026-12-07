@@ -202,7 +202,12 @@ Resolved by reading the sources:
     (permitted because euid is 0), `chdir("/")`, stdio to `/dev/null`, default
     SIGPIPE, so the daemon is indistinguishable from one started by rc. The
     environment stays empty (neither daemon reads it).
-    Worst case ~10 s (stop 4 s + start 3 s + rollback 3 s); monbsd waits 12 s.
+    Time budget: stop <= 4 s, then the new start and (if needed) the rollback
+    each share ONE 3 s deadline covering both the intermediate process and the
+    wait for a daemon to appear, so the worst case is ~10 s plus sysctl time;
+    monbsd waits 14 s. The helper ignores SIGINT/SIGHUP/SIGTERM/SIGQUIT (it shares
+    monbsd's terminal), so only monbsd's own SIGKILL timeout can interrupt it;
+    the started daemon gets default signals and umask 022 back.
 
 11. **Frequency pinning (phase 3).** `kern_cpu.c` `cpufreq_curr_sysctl`: reads
     `CPUFREQ_GET`, `sysctl_handle_int`, then for every cpufreq device

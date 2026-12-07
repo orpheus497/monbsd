@@ -89,6 +89,13 @@ int main(void) {
     d.tz_temp = 106.0; derive_thermal_state(&d);
     CHECK(strcmp(d.thermal_state, "Critical") == 0, "at/above _CRT");
 
+    /* an implausible zone (below 0 C) is skipped, later zones are still read */
+    reset();
+    set_i("hw.acpi.thermal.tz0.temperature", K(-5.0));
+    set_i("hw.acpi.thermal.tz1.temperature", K(66.0));
+    memset(&d, 0, sizeof(d)); read_thermal_zone(&d);
+    CHECK(NEAR(d.tz_temp, 66.0), "bogus tz0 does not hide tz1");
+
     reset(); memset(&d, 0, sizeof(d)); d.cpu_temp = -1.0;
     read_thermal_zone(&d); derive_thermal_state(&d);
     CHECK(d.tz_temp < 0 && strcmp(d.thermal_state, "N/A") == 0, "no zone, no cpu temp -> N/A");
