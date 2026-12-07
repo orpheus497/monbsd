@@ -4,6 +4,14 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed (remaining review items)
+- powerd restart replaces earlier `-a`/`-b` options instead of accumulating them, and succeeds only after the launcher exited 0.
+- `pd_find` counts only candidates with a trusted executable path, so a stray root-owned `powerd` elsewhere no longer blocks the real one.
+- Thermal state is `N/A` when no ACPI zone is readable; a core that fails to report no longer hides the others.
+- Frequency table: `"0"` (no settable levels) is shown as hardware-managed, a failed read as "no cpufreq driver".
+- Intel GPU: telemetry is read only from the GPU's own DRM node (never another card's), re-validated every ~5 s so a driver detach is noticed; requested frequency is shown when it differs from the actual one.
+- `f` re-reads the current frequency before choosing the next level.
+
 ### Fixed (robustness and onboarding)
 - Terminal: alternate screen, raw mode restored by one async-signal-safe path on normal exit,
   SIGINT/TERM/HUP, fatal signals (SEGV, BUS, FPE, ILL, ABRT, QUIT, SYS) and `exit()`; SIGTSTP/SIGCONT

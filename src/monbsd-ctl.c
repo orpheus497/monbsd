@@ -265,8 +265,17 @@ static int pd_find(struct pd_found *f) {
 
     if (len < 0) return PD_ERR;
     for (size_t i = 0; i < (size_t)len / sizeof(*kp); i++) {
+        char cpath[PATH_MAX];
+        int cm[4];
+        size_t cl = sizeof(cpath);
         if (!pd_comm_ok(kp[i].ki_comm)) continue;
         if (kp[i].ki_uid != 0 || kp[i].ki_ruid != 0) continue;     /* impostor or not ours */
+        /* Count only candidates whose executable is a trusted path: a root-owned
+         * /tmp/powerd beside the real daemon must not make the real one "several". */
+        cm[0] = CTL_KERN; cm[1] = KERN_PROC; cm[2] = KERN_PROC_PATHNAME; cm[3] = (int)kp[i].ki_pid;
+        if (sysctl(cm, 4, cpath, &cl, NULL, 0) != 0) { free(kp); return PD_ERR; }   /* fail closed */
+        cpath[sizeof(cpath) - 1] = '\0';
+        if (!pd_path_ok(cpath)) continue;
         if (kp[i].ki_tdev != (uint64_t)NODEV) { tty++; continue; } /* foreground run */
         found++;
         pid = kp[i].ki_pid;
@@ -283,7 +292,7 @@ static int pd_find(struct pd_found *f) {
         memset(f, 0, sizeof(*f));
         if (sysctl(pm, 4, f->path, &pl, NULL, 0) != 0) return PD_ERR;
         f->path[sizeof(f->path) - 1] = '\0';
-        if (!pd_path_ok(f->path)) return PD_NONE;      /* named powerd, but not the real thing */
+        if (!pd_path_ok(f->path)) return PD_NONE;      /* raced: no longer the real thing */
         if (sysctl(am, 4, f->args, &al, NULL, 0) != 0) return PD_ERR;
         f->args[al] = '\0';
         f->argslen = al;

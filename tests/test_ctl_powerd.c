@@ -237,6 +237,11 @@ int main(void) {
     CHECK(has_line(0, "/usr/sbin/powerd|powerd -n adaptive -p 100 -a max -b max|cwd=/|um=022|ign=0"),
           "old -a/-b dropped, so six changes cannot exceed the token limit");
 
+    /* ---- an impostor beside the real daemon does not make it "several" ---- */
+    reset(); seen_execs = 0; GOOD;
+    add(777, "powerd", 0, (uint64_t)NODEV, "/tmp/powerd", ARGS("powerd"));
+    CHECK(do_powerd("min") == EX_OK, "real daemon still controllable beside an untrusted powerd");
+
     /* ---- daemon that ignores SIGTERM: no escalation, nothing started ---- */
     reset(); seen_execs = 0; GOOD; procs[0].dies_on_term = 0;
     CHECK(do_powerd("min") == EX_TEMPFAIL, "stuck daemon -> temporary failure");

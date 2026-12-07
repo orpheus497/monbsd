@@ -62,7 +62,7 @@ int ioctl(int fd, unsigned long req, ...) {
     if (req == PCIOCGETCONF) {
         struct pci_conf_io *pc = arg;
         fake_getconf_calls++;
-        if (fake_list_changed_once) { fake_list_changed_once = 0; pc->status = PCI_GETCONF_LIST_CHANGED; return 0; }
+        if (fake_list_changed_once && fake_getconf_calls >= 2) { fake_list_changed_once = 0; pc->status = PCI_GETCONF_LIST_CHANGED; return 0; }
         u_int cap = pc->match_buf_len / sizeof(struct pci_conf), n = 0;
         while (n < cap && (int)(pc->offset + n) < fake_ndev) {
             struct pci_conf *c = &pc->matches[n];
@@ -119,6 +119,9 @@ int main(void) {
     fake_getconf_calls = 0; fake_list_changed_once = 1;
     n = pci_scan_fd(0, &pcie, &aspm);
     CHECK(n == NDEV, "count after PCI_GETCONF_LIST_CHANGED restart");
+    /* the change hits on the 2nd request, after a full page was counted: the
+     * restart must discard that page, not add it twice */
+    CHECK(pcie == 3 + (NDEV - 5) && aspm == 2 + (NDEV - 5), "PCIe/ASPM counts not doubled by the restart");
 
     /* empty bus */
     fake_ndev = 0;

@@ -124,10 +124,10 @@ int main(void) {
     read_intel_gpu(&g, 0);
     CHECK(g.freq_mhz == 350 && g.freq_act_mhz == 300 && g.freq_max_mhz == 1150 && g.throttled == 1, "i915 freq + throttle");
 
-    /* unit 1 requested but only card0 answers: first responding card is used */
+    /* unit 1 requested but only card0 answers: never show card0's numbers on unit 1 */
     memset(&g, 0, sizeof(g)); g.throttled = -1;
     read_intel_gpu(&g, 1);
-    CHECK(g.freq_mhz == 350, "falls back to a responding card");
+    CHECK(g.freq_mhz == 0 && g.freq_act_mhz == 0 && g.throttled == -1, "no fallback to another card");
 
     /* drm-kmod absent: nothing invented */
     reset(); memset(&g, 0, sizeof(g)); g.throttled = -1;

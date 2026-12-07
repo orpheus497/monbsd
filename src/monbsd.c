@@ -538,7 +538,7 @@ static void read_coretemp_info(struct mon_data *d) {
  */
 static void derive_thermal_state(struct mon_data *d) {
     const char *st;
-    if (d->tz_temp < 0) st = d->cpu_temp >= 0 ? "Normal" : "N/A";
+    if (d->tz_temp < 0) st = "N/A";                 /* no trip points to compare a core reading with */
     else if (d->tz_crt > 0 && d->tz_temp >= d->tz_crt) st = "Critical";
     else if (d->tz_hot > 0 && d->tz_temp >= d->tz_hot) st = "Hot";
     else if (d->tz_psv > 0 && d->tz_temp >= d->tz_psv) st = "Passive cooling";
@@ -1390,14 +1390,12 @@ static int find_drm_unit(int pci_unit) {
 static void read_intel_gpu(struct gpu_data *g, int drm_unit) {
     char name[96];
     long cur = -1;
-    int card = drm_unit < 0 ? 0 : drm_unit;
-    for (int tries = 0; tries < 4 && cur < 0; tries++) {
-        int c = (tries == 0) ? card : tries - 1;
-        if (tries > 0 && c == card) continue;
-        snprintf(name, sizeof(name), "sys.class.drm.card%d.gt_cur_freq_mhz", c);
-        cur = read_lkpi_long(name);
-        if (cur >= 0) card = c;
-    }
+    int card = drm_unit;
+    if (card < 0) return;
+    /* Only this GPU's own node: another card answering would put its
+     * numbers on this row. An unreadable node leaves the values unknown. */
+    snprintf(name, sizeof(name), "sys.class.drm.card%d.gt_cur_freq_mhz", card);
+    cur = read_lkpi_long(name);
     if (cur < 0) return;
     g->freq_mhz = (double)cur;
     snprintf(name, sizeof(name), "sys.class.drm.card%d.gt_act_freq_mhz", card);
@@ -1689,10 +1687,13 @@ void gather_data(struct mon_data *d) {
 
     if (tick_count % 50 == 0) {   /* changes only when a cpufreq driver (un)loads */
         size = sizeof(d->freq_levels);
-        if (sysctlbyname("dev.cpu.0.freq_levels", d->freq_levels, &size, NULL, 0) == 0)
+        if (sysctlbyname("dev.cpu.0.freq_levels", d->freq_levels, &size, NULL, 0) == 0) {
             sanitize_str(d->freq_levels);
-        else
-            d->freq_levels[0] = '\0';
+            /* kern_cpu.c reports "0" for a driver that offers no settable levels */
+            if (strcmp(d->freq_levels, "0") == 0) d->freq_levels[0] = '\0';
+        } else {
+            strlcpy(d->freq_levels, "?", sizeof(d->freq_levels));   /* read failed: no cpufreq at all */
+        }
     }
 
     {
@@ -1825,7 +1826,8 @@ void gather_data(struct mon_data *d) {
             } else {
                 /* The KMS driver (i915kms/amdgpu) may be kldloaded after
                  * monbsd starts, so keep looking until it shows up. */
-                if (g_cache[i].drm_unit < 0 && tick_count % 5 == 0)
+                if ((g_cache[i].drm_unit < 0 && tick_count % 5 == 0) ||
+                    (g_cache[i].drm_unit >= 0 && tick_count % 50 == 0))      /* also notice a detach */
                     g_cache[i].drm_unit = find_drm_unit(g_cache[i].pci_unit);
                 d->gpus[i].kms = g_cache[i].drm_unit >= 0;
                 if (g_cache[i].is_intel && tick_count % 5 == 0) {
@@ -2146,6 +2148,11 @@ static void render_thermal_power_box(struct mon_data *d, int box_top, int box_bo
             double act = d->gpus[i].freq_act_mhz > 0 ? d->gpus[i].freq_act_mhz : d->gpus[i].freq_mhz;
             snprintf(buf, sizeof(buf), "%.0f MHz", act);
             size_t len = strlen(buf);
+            if (d->gpus[i].freq_act_mhz > 0 && d->gpus[i].freq_mhz > 0 &&
+                d->gpus[i].freq_act_mhz != d->gpus[i].freq_mhz) {
+                snprintf(buf + len, sizeof(buf) - len, " (req %.0f)", d->gpus[i].freq_mhz);
+                len = strlen(buf);
+            }
             if (d->gpus[i].freq_max_mhz > 0)
                 snprintf(buf + len, sizeof(buf) - len, " / %.0f", d->gpus[i].freq_max_mhz);
             len = strlen(buf);
@@ -2205,6 +2212,10 @@ static void render_thermal_power_box(struct mon_data *d, int box_top, int box_bo
     char *pp = d->freq_levels;
     if (*pp == '\0' && r < box_bot)
         draw_heading(r++, c2x + 4, c2inner - 2, 0, "hardware-managed (no levels)");
+    else if (*pp == '?' && r < box_bot) {
+        draw_heading(r++, c2x + 4, c2inner - 2, 0, "no cpufreq driver");
+        pp++;
+    }
     while (*pp && r < box_bot) {
         char level[32]; int n; if (sscanf(pp, "%31s%n", level, &n) != 1) break;
         char *slash = strchr(level, '/');
