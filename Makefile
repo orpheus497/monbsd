@@ -69,9 +69,16 @@ uninstall-user:
 		echo "\$$HOME is not set or empty; skipping user uninstall."; \
 	fi
 
-.PHONY: all clean install uninstall install-user uninstall-user tests bench check purge
+.PHONY: all clean install uninstall install-user uninstall-user tests bench check purge rebuild
 
-install: ${TARGET} ${CTL}
+# CTL_GROUP and PREFIX are compiled into the binaries (the helper's group
+# check, monbsd's helper path), and make cannot see that a variable changed,
+# so install always rebuilds with the values it was given.
+rebuild:
+	rm -f ${TARGET} ${CTL}
+	${MAKE} ${TARGET} ${CTL}
+
+install: rebuild
 	mkdir -p ${BINDIR}
 	mkdir -p ${MANDIR}
 	mkdir -p ${LIBEXECDIR}

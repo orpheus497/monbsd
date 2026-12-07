@@ -110,6 +110,7 @@ int main(void) {
     CHECK(last_call_is("powerd adaptive"), "unreadable mode: cycle starts at its first entry");
     CHECK(strstr(g_ctl_msg, "was unknown"), "unreadable mode is stated, not guessed");
     CHECK(d.powerd_pid == 0 && g_pd_rescan == 1, "pid invalidated and rescan forced after a restart");
+    CHECK(g_ctl_flashes == 1, "busy line drawn once before the blocking helper call");
 
     /* freq stepping */
     {

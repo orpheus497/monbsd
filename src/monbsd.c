@@ -904,6 +904,22 @@ static int g_pd_rescan = 0;                /* force the power-daemon scan on the
 static char g_ctl_msg[96];
 static unsigned int g_ctl_msg_until = 0;   /* tick_count at which the message expires */
 
+/*
+ * Draws `msg` on the bottom line immediately. Used before a helper call that
+ * can block for seconds (powerd restart), when the main loop cannot redraw.
+ * g_ctl_flashes counts calls so tests can check it without a terminal.
+ */
+static int g_ctl_flashes = 0;
+static void ctl_flash(const char *msg) {
+    g_ctl_flashes++;
+    if (!isatty(STDOUT_FILENO)) return;
+    char clean[96];
+    strlcpy(clean, msg, sizeof(clean));
+    sanitize_str(clean);
+    printf("\033[%d;1H\033[2K\033[7m %s \033[0m", term_height, clean);
+    fflush(stdout);
+}
+
 static void ctl_say(const char *msg) {
     strlcpy(g_ctl_msg, msg, sizeof(g_ctl_msg));
     sanitize_str(g_ctl_msg);
@@ -990,7 +1006,8 @@ static void ctl_cycle_cx(struct mon_data *d) {
  * 'p': cycle the power daemon's AC/battery mode. powerd(8) and powerd++ read
  * the mode only from their command line, so the helper restarts the daemon
  * (which can take several seconds; the helper bounds itself at ~10 s, so
- * allow 14 s before giving up on it). The current AC mode is read from the
+ * allow 14 s before giving up on it). A busy line is drawn first and keys
+ * typed during the wait are discarded afterwards. The current AC mode is read from the
  * daemon's own arguments (kern.proc.args, readable unprivileged): the last
  * "-a X" / "-aX" / "--ac X" / "--ac=X" wins; with none given both daemons
  * default to hiadaptive on AC.
@@ -1040,7 +1057,11 @@ static void ctl_cycle_powerd(struct mon_data *d) {
     const char *next = pd_modes[cur < 0 ? 0 : (cur + 1) % 4];
     char what[64];
     snprintf(what, sizeof(what), cur < 0 ? "powerd mode %s (was unknown)" : "powerd mode %s", next);
+    char busy[96];
+    snprintf(busy, sizeof(busy), "powerd: restarting in mode %s - up to 14 s, please wait...", next);
+    ctl_flash(busy);
     int rc = run_ctl_t("powerd", next, 140);
+    tcflush(STDIN_FILENO, TCIFLUSH);   /* drop keys typed while the screen was frozen */
     ctl_report(what, rc);
     /* The daemon has a new pid now (or none): rescan on the next tick so the
      * following press reads the live process, not the dead one. */

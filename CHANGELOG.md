@@ -8,6 +8,14 @@ All notable changes to `monbsd` will be documented in this file.
 - `sudo make install` now installs monbsd, the control helper and the man page in one step
   (`install-ctl` / `uninstall-ctl` are gone); `sudo make uninstall` removes all of it.
 
+### Fixed (second review)
+- `sudo make install CTL_GROUP=... PREFIX=...` now takes effect: `install` always rebuilds, because
+  both values are compiled into the binaries.
+- `p` draws a "restarting powerd..." line before the blocking helper call and discards keys typed
+  while it ran.
+- `test_ctl_logic` now drives the helper's `main()`: verb dispatch, arity, validation and the
+  ignored signals.
+
 ### Fixed (review of the control helper)
 - `monbsd-ctl` ignores SIGINT/SIGHUP/SIGTERM/SIGQUIT so Ctrl+C or a closed terminal
   cannot kill it between stopping and restarting powerd; the restarted daemon gets default

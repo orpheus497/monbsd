@@ -54,6 +54,30 @@ int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, const void *newp
     return -1;
 }
 
+/* Fakes for driving ctl_main() itself: the group lookup answers with the
+ * caller's own group, and the process table is empty (no power daemon). */
+#include <grp.h>
+#include <signal.h>
+static int deny_group;
+struct group *getgrnam(const char *name) {
+    static struct group g;
+    (void)name;
+    g.gr_name = (char *)"fake";
+    g.gr_gid = deny_group ? (gid_t)4000000000u : getgid();
+    return &g;
+}
+int sysctl(const int *mib, unsigned len, void *oldp, size_t *oldlenp, const void *newp, size_t newlen) {
+    (void)mib; (void)len; (void)oldp; (void)newp; (void)newlen;
+    *oldlenp = 0;
+    return 0;
+}
+
+static int run_main(const char *a1, const char *a2, const char *a3) {
+    char *argv[5] = {(char *)"monbsd-ctl", (char *)a1, (char *)a2, (char *)a3, NULL};
+    int argc = a1 == NULL ? 1 : a2 == NULL ? 2 : a3 == NULL ? 3 : 4;
+    return ctl_main(argc, argv);
+}
+
 static int failures;
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); failures++; } } while (0)
 
@@ -157,6 +181,43 @@ int main(void) {
     CHECK(do_cx("C3") == EX_OK && strcmp(wlog[0], "hw.acpi.cpu.cx_lowest=C3") == 0, "Cx write");
     reset();
     CHECK(do_cx("C2") == EX_UNAVAILABLE, "no ACPI cpu node: unavailable");
+
+    /* ---- ctl_main(): verb dispatch, arity, validation, signal setup ---- */
+    {
+        deny_group = 0;
+        reset();
+        add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+        add_w("dev.hwpstate_intel.0.epp", 0);
+        add_w("hw.acpi.cpu.cx_lowest", 0);
+        CHECK(run_main(NULL, NULL, NULL) == EX_USAGE, "no verb -> usage");
+        CHECK(run_main("version", NULL, NULL) == EX_OK, "version");
+        CHECK(run_main("version", "x", NULL) == EX_USAGE, "version takes no argument");
+        CHECK(run_main("bogus", "1", NULL) == EX_USAGE, "unknown verb");
+        CHECK(run_main("epp", "64", NULL) == EX_OK && nwlog == 1, "epp dispatched");
+        CHECK(run_main("epp", NULL, NULL) == EX_USAGE, "epp needs an argument");
+        CHECK(run_main("epp", "64", "extra") == EX_USAGE, "epp rejects extra arguments");
+        CHECK(run_main("epp", "256", NULL) == EX_USAGE && nwlog == 1, "epp out of range writes nothing");
+        CHECK(run_main("cx", "C2", NULL) == EX_OK && nwlog == 2, "cx dispatched");
+        CHECK(run_main("cx", "c2", NULL) == EX_USAGE && nwlog == 2, "cx validated");
+        CHECK(run_main("freq", NULL, NULL) == EX_USAGE, "freq needs an argument");
+        CHECK(run_main("freq", "0", NULL) == EX_USAGE, "freq 0 rejected");
+        CHECK(run_main("freq", "28x0", NULL) == EX_USAGE, "freq junk rejected");
+        CHECK(run_main("freq", "2800", NULL) == EX_UNAVAILABLE, "freq dispatched (no levels node here)");
+        CHECK(run_main("powerd", NULL, NULL) == EX_USAGE, "powerd needs an argument");
+        CHECK(run_main("powerd", "Max", NULL) == EX_USAGE, "powerd mode validated");
+        CHECK(run_main("powerd", "max", NULL) == EX_UNAVAILABLE, "powerd dispatched (no daemon in the fake table)");
+        /* main() must leave these ignored: the helper shares monbsd's terminal */
+        int sigs[] = {SIGINT, SIGHUP, SIGTERM, SIGQUIT, SIGPIPE};
+        for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+            struct sigaction sa;
+            CHECK(sigaction(sigs[i], NULL, &sa) == 0 && sa.sa_handler == SIG_IGN, "signal ignored by main()");
+        }
+        if (getuid() != 0) {      /* root is always allowed, so the denial path needs a non-root runner */
+            deny_group = 1; int before = nwlog;
+            CHECK(run_main("epp", "64", NULL) == EX_NOPERM && nwlog == before, "caller outside the group is refused");
+            deny_group = 0;
+        }
+    }
 
     /* ---- group check ---- */
     CHECK(caller_in_group(getgid()), "own primary group accepted");
