@@ -37,6 +37,7 @@
  */
 #include <sys/types.h>
 #include <sys/param.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -498,6 +499,26 @@ static void secure_stdio(void) {
     }
 }
 
+#ifndef MONBSD_CTL_LOCK
+#define MONBSD_CTL_LOCK "/var/run/monbsd-ctl.lock"
+#endif
+
+/* Returns 0 with the lock held for the life of the process; -1 if another
+ * helper holds it or the lock file is not a plain root-owned file. */
+static int g_ctl_lock_fd = -1;
+
+static int take_ctl_lock(void) {
+    struct stat st;
+    int fd;
+    if (g_ctl_lock_fd >= 0) return 0;          /* already ours (tests call main() repeatedly) */
+    fd = open(MONBSD_CTL_LOCK, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) { close(fd); return -1; }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); return -1; }
+    g_ctl_lock_fd = fd;                        /* kept open until exit */
+    return 0;
+}
+
 static int usage(void) {
     fprintf(stderr, "usage: monbsd-ctl version | epp <0-255> | cx <C1-C8|Cmax> |\n       freq <MHz> | powerd <max|min|adaptive|hiadaptive>\n");
     return EX_USAGE;
@@ -536,6 +557,14 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "version") == 0 && argc == 2) {
         puts("monbsd-ctl " CTL_VERSION);
         return EX_OK;
+    }
+    /* One verb at a time system-wide: two powerd restarts or EPP fan-outs
+     * running together would race. flock(2) is released by the kernel when
+     * we exit, so a crash cannot leave it stuck. */
+    if (take_ctl_lock() != 0) {
+        syslog(LOG_NOTICE, "uid=%u busy: another monbsd-ctl is running", (unsigned)getuid());
+        fprintf(stderr, "monbsd-ctl: busy\n");
+        return EX_TEMPFAIL;
     }
     if (strcmp(argv[1], "epp") == 0 && argc == 3) {
         if (parse_uint(argv[2], 0, 255, &v) != 0) {

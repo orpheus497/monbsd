@@ -6,6 +6,10 @@
 .Nd system monitor for FreeBSD laptops
 .Sh SYNOPSIS
 .Nm
+.Op Fl c | Fl -check
+.Op Fl V | Fl -version
+.Op Fl h | Fl -help
+.Op Fl -no-lock
 .Sh DESCRIPTION
 .Nm
 is a lightweight terminal-based system monitor specifically designed for FreeBSD laptops.
@@ -31,6 +35,27 @@ ACPI states, battery status, and fan speed (where supported).
 .It
 Counts of installed packages and ports.
 .El
+.Sh OPTIONS
+.Bl -tag -width "-c, --check"
+.It Fl c , Fl -check
+Probe the system and print, for each optional dependency, whether it is
+available and the command that fixes it if not; exit status 1 only if
+FreeBSD itself cannot be identified.
+.It Fl V , Fl -version
+Print the version.
+.It Fl h , Fl -help
+Print usage.
+.It Fl -no-lock
+Do not take the per-user instance lock.
+.El
+.Pp
+The terminal must be at least 80 columns by 24 rows; a smaller one shows a
+notice.
+Only one instance runs per user: an exclusive
+.Xr flock 2
+on
+.Pa /tmp/monbsd.<uid>.lock
+is held for the life of the process and released by the kernel when it ends.
 .Sh ENVIRONMENT
 The environment is scrubbed with
 .Xr clearenv 3
@@ -276,7 +301,7 @@ to a terminal; freq: a power daemon is running).
 .Sh INTERACTIVE COMMANDS
 The following keys can be used while
 .Nm
-is running:
+is running (the arrow, Home, End and function keys are ignored):
 .Bl -tag -width "q, Q, Ctrl+C" -compact
 .It Ic q, Q, Ctrl+C
 Exit the program.
@@ -298,6 +323,8 @@ Step the power daemon's mode through adaptive, hiadaptive, maximum and
 minimum (AC and battery).
 The current AC mode is read from the running daemon's arguments.
 The daemon is restarted, which can take a few seconds.
+Pressing the key a second time within about three seconds confirms; the same applies to
+.Ic f .
 Requires the control helper and exactly one running power daemon.
 .El
 .Pp

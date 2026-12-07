@@ -4,6 +4,23 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed (robustness and onboarding)
+- Terminal: alternate screen, raw mode restored by one async-signal-safe path on normal exit,
+  SIGINT/TERM/HUP, fatal signals (SEGV, BUS, FPE, ILL, ABRT, QUIT, SYS) and `exit()`; SIGTSTP/SIGCONT
+  suspend and resume cleanly; a closed terminal (SIGPIPE/write error) ends the program.
+- Refresh: one `write(2)` per frame inside synchronized-update escapes; the footer is cut to
+  width-1 so it can never wrap and scroll the screen; below 80x24 a notice replaces the layout;
+  columns are no longer forced wider than the terminal; the per-frame cursor-show and the changing
+  tick counter are gone.
+- Input: escape sequences (arrows, End, F1/F2) are swallowed whole instead of triggering `f`/`p`/quit;
+  commands are lowercase only; `p` and `f` need a second press; type-ahead is dropped, one command per frame.
+- Single instance: per-user `flock` lock (`--no-lock` to override); the helper serializes verbs with
+  `/var/run/monbsd-ctl.lock` so two restarts of powerd cannot race.
+- Child processes: pipes are close-on-exec, every `popen_safe` child is tracked and killed at exit.
+- New `monbsd --check` lists every optional dependency with the fix command, plus `--help`/`--version`;
+  README has a dependency table; man page has OPTIONS.
+- New `tests/test_ui_logic.c` (keys, confirmation, footer width, lock, check).
+
 ### Changed
 - `sudo make install` now installs monbsd, the control helper and the man page in one step
   (`install-ctl` / `uninstall-ctl` are gone); `sudo make uninstall` removes all of it.

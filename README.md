@@ -28,6 +28,21 @@ Without `/dev/cpuctl0` access, `monbsd` still runs:
 | PCI / PCIe | unaffected (`/dev/pci`) |
 | Everything else | unchanged |
 
+### Dependency checklist
+
+Run `monbsd --check` at any time. It probes this machine, prints `[ OK ]`, `[WARN]`, `[FAIL]` or `[INFO]` for each item and, for every gap, the exact command that fixes it. Nothing here is mandatory except FreeBSD itself; each gap only disables the feature named.
+
+| Feature | Needs | How to get it |
+|---------|-------|---------------|
+| Build | `cc` (base system `clang`), `make` (BSD make) | in the FreeBSD base system |
+| Live frequency | `cpuctl(4)` and root at startup (setuid install) | `sysrc -f /boot/loader.conf cpuctl_load=YES` |
+| CPU temperature | `coretemp(4)` (Intel) or `amdtemp(4)` (AMD) | `sysrc -f /boot/loader.conf coretemp_load=YES` (or `amdtemp_load=YES`) |
+| Frequency following load | `powerd(8)` or `powerd++` (not needed with HWP/CPPC) | `sysrc powerd_enable=YES && service powerd start` or `pkg install powerdxx` |
+| GPU frequency / throttle | drm-kmod KMS driver | `pkg install drm-kmod && sysrc kld_list+=i915kms` (`amdgpu` for AMD) |
+| NVIDIA GPU stats | `nvidia-smi` from the NVIDIA driver | `pkg install nvidia-driver` |
+| Package counts | `pkg(8)` bootstrapped | `pkg bootstrap` |
+| Control keys `e x p f` | the installed helper and membership of its group | `sudo make install`, then `pw groupmod wheel -m <login>` and log in again |
+
 ## Installation
 
 To build and install `monbsd` as a system command:
@@ -55,7 +70,7 @@ Simply run:
 monbsd
 ```
 
-Press `q` to exit. With the control helper installed: `e` cycles EPP, `x` cycles the Cx limit, `p` cycles the powerd/powerd++ mode (adaptive, hiadaptive, max, min; restarts the daemon with its other options kept), `f` pins the CPU frequency to the next lower level (only for drivers with frequency levels and no running powerd).
+Press `q` (or `Q`, Ctrl+C) to exit. The terminal must be at least 80x24; smaller shows a notice instead of a broken layout. Only one monbsd runs per user (`/tmp/monbsd.<uid>.lock`, released by the kernel if it dies); `--no-lock` allows another. Options: `-c`/`--check`, `-V`/`--version`, `-h`/`--help`. `p` and `f` ask for a second press of the same key within about 3 seconds before acting. With the control helper installed: `e` cycles EPP, `x` cycles the Cx limit, `p` cycles the powerd/powerd++ mode (adaptive, hiadaptive, max, min; restarts the daemon with its other options kept), `f` pins the CPU frequency to the next lower level (only for drivers with frequency levels and no running powerd).
 
 ## Configuration
 
@@ -68,7 +83,7 @@ Press `q` to exit. With the control helper installed: `e` cycles EPP, `x` cycles
 - **Thermals:** "State" compares the hottest ACPI thermal zone with its own trip points; "TCC tripped" is the sticky `dev.cpu.0.coretemp.throttle_log` flag.
 - **PCI / PCIe:** counts come from `PCIOCGETCONF` on `/dev/pci` (all PCI domains); "PCIe Links" shows functions with a PCI Express capability and how many have ASPM enabled. If `/dev/pci` cannot be queried, `pciconf -l` is used and the PCIe row is omitted.
 - **GPU telemetry:** The program enumerates GPUs from `pciconf -lv`. NVIDIA devices get temperature, utilization, and VRAM data through `nvidia-smi` when available. Intel GPUs report requested/actual/maximum frequency and the throttle flag from drm-kmod's linuxkpi sysfs sysctls (`sys.class.drm.cardN.*`), matched to the PCI device through `dev.drmn.N.%parent`; with no KMS driver loaded the row says so. AMD GPUs currently show model and driver state only.
-- **Control (optional):** monbsd itself never writes sysctls. With the helper that `sudo make install` installs (mode 4750 root:wheel), `e` steps the energy/performance preference through 0/64/128/255 on all CPUs (Intel HWP or AMD CPPC) and `x` steps the deepest allowed C-state. The helper accepts only those two verbs, validates every argument and logs each request to syslog. Changes are runtime-only; persist them in `sysctl.conf`/`loader.conf`. See `docs/CONTROL-DESIGN.md`.
+- **Control (optional):** monbsd itself never writes sysctls. With the helper that `sudo make install` installs (mode 4750 root:wheel), `e` steps the energy/performance preference through 0/64/128/255 on all CPUs (Intel HWP or AMD CPPC) and `x` steps the deepest allowed C-state. The helper accepts only four verbs (`epp`, `cx`, `freq`, `powerd`), runs one at a time (`/var/run/monbsd-ctl.lock`), validates every argument and logs each request to syslog. Changes are runtime-only; persist them in `sysctl.conf`/`loader.conf`. See `docs/CONTROL-DESIGN.md`.
 
 ## Development
 

@@ -39,6 +39,8 @@
 #include <pthread.h>
 #include <sys/wait.h>
 #include <sys/pciio.h>
+#include <sys/file.h>
+#include <grp.h>
 #include <dev/pci/pcireg.h>
 
 /*
@@ -271,21 +273,113 @@ void handle_sigwinch(int sig) { (void)sig; resize_pending = 1; }
 
 static void handle_exit_signal(int sig) { exit_signo = sig; }   /* async-signal-safe */
 
-void disable_raw_mode() {
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
-    printf("\033[?25h");
+/*
+ * Terminal ownership. The UI runs on the alternate screen (so the user's
+ * scrollback and prompt come back untouched), in raw mode, with the cursor
+ * hidden. Everything that can run inside a signal handler - restoring,
+ * re-entering - uses only write(2) and tcsetattr(3), which POSIX lists as
+ * async-signal-safe; stdio is never touched from a handler.
+ */
+static struct termios g_raw_termios;
+static volatile sig_atomic_t g_term_ready = 0;     /* orig_termios/g_raw_termios are valid */
+static volatile sig_atomic_t g_term_active = 0;    /* the UI currently owns the terminal */
+
+static void term_write(const char *str) {
+    size_t n = strlen(str);
+    while (n > 0) {
+        ssize_t w = write(STDOUT_FILENO, str, n);
+        if (w < 0) { if (errno == EINTR) continue; return; }
+        str += w; n -= (size_t)w;
+    }
 }
 
+static void term_restore(void) {          /* async-signal-safe; idempotent */
+    if (!g_term_active) return;
+    g_term_active = 0;
+    term_write("\033[0m\033[?25h\033[?1049l");
+    if (g_term_ready) tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
+}
+
+static void term_enter(void) {            /* async-signal-safe; idempotent */
+    if (g_term_active || !g_term_ready) return;
+    tcsetattr(STDIN_FILENO, TCSANOW, &g_raw_termios);
+    term_write("\033[?1049h\033[?25l\033[2J");
+    g_term_active = 1;
+}
+
+static void kill_children(void);          /* defined with popen_safe() */
+
+static void on_exit_cleanup(void) {
+    fflush(stdout);                       /* push any buffered frame out first */
+    kill_children();
+    term_restore();
+}
+
+void disable_raw_mode() { term_restore(); }
+
 void enable_raw_mode() {
-    tcgetattr(STDIN_FILENO, &orig_termios);
-    atexit(disable_raw_mode);
-    struct termios raw = orig_termios;
-    raw.c_lflag &= ~(ECHO | ICANON | ISIG | IEXTEN);
-    raw.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
-    raw.c_cc[VMIN] = 0;
-    raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
-    printf("\033[?25l");
+    if (tcgetattr(STDIN_FILENO, &orig_termios) != 0) return;
+    g_raw_termios = orig_termios;
+    g_raw_termios.c_lflag &= ~(ECHO | ICANON | ISIG | IEXTEN);
+    g_raw_termios.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    g_raw_termios.c_cc[VMIN] = 0;
+    g_raw_termios.c_cc[VTIME] = 0;
+    g_term_ready = 1;
+    atexit(on_exit_cleanup);
+    term_enter();
+}
+
+/* Crash/abort/quit/pipe-closed: put the terminal back, then die the normal way. */
+static void fatal_signal(int sig) {
+    term_restore();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/* SIGTSTP (kill -TSTP, job control from outside): give the terminal back,
+ * stop, and take it again on resume. ISIG is off, so Ctrl+Z is not generated
+ * from the keyboard. */
+static void tstp_signal(int sig) {
+    sigset_t set;
+    (void)sig;
+    term_restore();
+    signal(SIGTSTP, SIG_DFL);
+    sigemptyset(&set);
+    sigaddset(&set, SIGTSTP);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    raise(SIGTSTP);                       /* stops here until SIGCONT */
+    signal(SIGTSTP, tstp_signal);
+    term_enter();
+    resize_pending = 1;
+}
+
+static void cont_signal(int sig) {        /* resumed (also after SIGSTOP, which cannot be caught) */
+    (void)sig;
+    term_enter();
+    resize_pending = 1;
+}
+
+static void install_signal_handlers(void) {
+    struct sigaction sa;
+    static const int fatal[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGQUIT, SIGSYS};
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = fatal_signal;
+    sa.sa_flags = SA_RESETHAND | SA_NODEFER;
+    for (size_t i = 0; i < sizeof(fatal) / sizeof(fatal[0]); i++) sigaction(fatal[i], &sa, NULL);
+
+    sa.sa_flags = 0;                      /* no SA_RESTART: let usleep()/read() return early */
+    sa.sa_handler = handle_exit_signal;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sa.sa_handler = tstp_signal;
+    sigaction(SIGTSTP, &sa, NULL);
+    sa.sa_handler = cont_signal;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGCONT, &sa, NULL);
+    signal(SIGWINCH, handle_sigwinch);
+    signal(SIGPIPE, SIG_IGN);             /* a closed terminal shows up as a write error: see the main loop */
 }
 
 /* Replace terminal-hostile control bytes (incl. ESC) with spaces.
@@ -678,9 +772,42 @@ static int count_dir_executables(const char *path) {
  * pclose_safe() to reap the child and avoid a zombie process. Returns
  * NULL on failure with no fd/resource left open.
  */
+/*
+ * Children started by popen_safe() are remembered so that quitting can stop
+ * them instead of leaving pkg/nvidia-smi/pciconf running. Slots are claimed
+ * and released with atomic operations (threads start children too); a pid is
+ * released *before* it is reaped so a recycled pid is never signalled.
+ */
+#define MAX_CHILDREN 16
+static pid_t g_children[MAX_CHILDREN];
+
+static void child_register(pid_t pid) {
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+        pid_t expect = 0;
+        if (__atomic_compare_exchange_n(&g_children[i], &expect, pid, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    }
+}
+
+static void child_release(pid_t pid) {
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+        pid_t expect = pid;
+        if (__atomic_compare_exchange_n(&g_children[i], &expect, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    }
+}
+
+static void kill_children(void) {
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+        pid_t pid = __atomic_load_n(&g_children[i], __ATOMIC_ACQUIRE);
+        if (pid > 0) kill(pid, SIGTERM);
+    }
+}
+
 static FILE *popen_safe(const char *path, char *const argv[], pid_t *pid_out) {
     int pipe_fds[2];
-    if (pipe(pipe_fds) == -1) return NULL;
+    /* O_CLOEXEC: another thread's child must not inherit this pipe, or the
+     * reader would not see EOF until that unrelated child exits. dup2() onto
+     * stdout in the child clears the flag on the one descriptor that must stay. */
+    if (pipe2(pipe_fds, O_CLOEXEC) == -1) return NULL;
     pid_t pid = fork();
     if (pid == -1) { close(pipe_fds[0]); close(pipe_fds[1]); return NULL; }
     if (pid == 0) {
@@ -697,10 +824,13 @@ static FILE *popen_safe(const char *path, char *const argv[], pid_t *pid_out) {
         _exit(1);
     }
     close(pipe_fds[1]);
+    child_register(pid);
     *pid_out = pid;
     FILE *fp = fdopen(pipe_fds[0], "r");
     if (fp == NULL) {
         close(pipe_fds[0]);
+        kill(pid, SIGTERM);
+        child_release(pid);
         (void)waitpid(pid, NULL, 0);
     }
     return fp;
@@ -709,6 +839,7 @@ static FILE *popen_safe(const char *path, char *const argv[], pid_t *pid_out) {
 /* Closes a popen_safe() pipe and reaps its child, preventing zombies. */
 static int pclose_safe(FILE *fp, pid_t pid) {
     fclose(fp);
+    child_release(pid);
     int status;
     if (waitpid(pid, &status, 0) == -1) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -965,7 +1096,7 @@ static void ctl_report(const char *what, int rc) {
     case 0:   snprintf(m, sizeof(m), "%s: applied", what); ctl_say(m); return;
     case 64:  why = "rejected as invalid"; break;
     case 69:  why = "not available on this system"; break;
-    case 75:  why = "kernel refused (see syslog)"; break;
+    case 75:  why = "kernel refused or helper busy (see syslog)"; break;
     case 77:  why = "not permitted (need group wheel)"; break;
     case 71:  why = "FAILED: no power daemon running, start it manually"; break;
     case 78:  why = "refused (power daemon running/several/on a terminal)"; break;
@@ -1102,6 +1233,98 @@ static void ctl_cycle_freq(struct mon_data *d) {
     snprintf(arg, sizeof(arg), "%d", next);
     snprintf(what, sizeof(what), "Freq %d MHz", next);
     ctl_report(what, run_ctl("freq", arg));
+}
+
+/* ============================ Keyboard, footer ============================ */
+/*
+ * Input is read in batches and fed through a tiny state machine that swallows
+ * escape sequences whole: arrow/Home/End/function keys arrive as ESC [ ... or
+ * ESC O x, and their final byte must never be mistaken for a command (End is
+ * ESC [ F, F1 is ESC O P, F2 is ESC O Q). Commands are lowercase only;
+ * 'Q' and Ctrl+C also quit.
+ */
+static int g_key_state = 0;      /* 0 normal, 1 after ESC, 2 inside CSI, 3 after ESC O */
+
+static void key_reset(void) { g_key_state = 0; }
+
+/* Returns a command byte ('e','x','p','f','q','Q',3) or 0 for anything else. */
+static int key_feed(unsigned char c) {
+    switch (g_key_state) {
+    case 0:
+        if (c == 0x1b) { g_key_state = 1; return 0; }
+        if (c == 3 || c == 'Q' || c == 'q' || c == 'e' || c == 'x' || c == 'p' || c == 'f') return c;
+        return 0;
+    case 1:
+        g_key_state = (c == '[') ? 2 : (c == 'O') ? 3 : 0;   /* ESC <other> = Alt+key: dropped */
+        return 0;
+    case 2:
+        if (c >= 0x40 && c <= 0x7e) g_key_state = 0;          /* final byte of the sequence */
+        return 0;
+    default:
+        g_key_state = 0;                                      /* ESC O <x> */
+        return 0;
+    }
+}
+
+/*
+ * Actions that interrupt power management ('p' restarts the daemon, 'f' pins
+ * the clock) need a second press of the same key within ~3 s; any other
+ * command cancels. The prompt shows on the status line.
+ */
+static int g_confirm_key = 0;
+static unsigned int g_confirm_until = 0;
+
+static int ctl_confirm(int key, const char *prompt) {
+    if (g_confirm_key == key && tick_count <= g_confirm_until) { g_confirm_key = 0; return 1; }
+    g_confirm_key = key;
+    g_confirm_until = tick_count + 30;
+    ctl_say(prompt);
+    return 0;
+}
+
+static void handle_command(struct mon_data *d, int c) {
+    if (c != 'p' && c != 'f') g_confirm_key = 0;
+    switch (c) {
+    case 'e': ctl_cycle_epp(d); break;
+    case 'x': ctl_cycle_cx(d); break;
+    case 'p':
+        if (ctl_confirm('p', "p: restart powerd in the next mode - press p again within 3 s to confirm"))
+            ctl_cycle_powerd(d);
+        break;
+    case 'f':
+        if (ctl_confirm('f', "f: pin CPUs to the next lower frequency - press f again within 3 s to confirm"))
+            ctl_cycle_freq(d);
+        break;
+    default: break;
+    }
+}
+
+/* Minimum size the three-column layout is laid out for. */
+#define MIN_W 80
+#define MIN_H 24
+
+/* Status line: the current message if there is one, else the key hint,
+ * padded/truncated to width-1 so it can never wrap (a wrap on the last row
+ * scrolls the whole screen). */
+static void build_footer(char *out, size_t outsz, int width) {
+    char line[256];
+    if (g_ctl_msg_until > tick_count && g_ctl_msg[0])
+        snprintf(line, sizeof(line), " %s", g_ctl_msg);
+    else
+        snprintf(line, sizeof(line), " q quit | e EPP | x Cx | f freq | p powerd | %s", VERSION);
+    int w = width - 1;
+    if (w < 0) w = 0;
+    if ((size_t)w >= outsz) w = (int)outsz - 1;
+    snprintf(out, outsz, "%-*.*s", w, w, line);
+}
+
+static void draw_too_small(void) {
+    char m[96];
+    int w = term_width - 1;
+    if (w < 1) return;
+    snprintf(m, sizeof(m), "Terminal too small: %dx%d (need %dx%d)", term_width, term_height, MIN_W, MIN_H);
+    move_cursor(1, 1);
+    printf("%-*.*s", w, w, m);
 }
 
 /* ============================ GPU helpers ============================ */
@@ -2019,7 +2242,7 @@ static void render_network_disks_box(struct mon_data *d, int box_top, int box_bo
 }
 
 void render(struct mon_data *d) {
-    int col_w = term_width / 3 - 1; if (col_w < 30) col_w = 30;
+    int col_w = term_width / 3 - 1;
     int h = term_height - 6;
     int box_top = 5;
     int box_bot = box_top + h - 1;
@@ -2032,6 +2255,192 @@ void render(struct mon_data *d) {
     render_network_disks_box(d, box_top, box_bot, h, col_w);
 }
 
+/* ============================ Single instance ============================ */
+/*
+ * One monbsd per user: an exclusive flock(2) on a per-uid file in /tmp. The
+ * kernel drops the lock when the process dies, so a crash never leaves a
+ * stale lock. The file is opened O_NOFOLLOW and must be a regular file owned
+ * by us with a single link, so another user cannot redirect it with a
+ * symlink or hard link. Returns 0 (locked), -1 (held; *holder = its pid or
+ * 0) or -2 (file unusable: carry on without the lock).
+ */
+static int g_lock_fd = -1;
+
+static int acquire_instance_lock(const char *path, pid_t *holder) {
+    struct stat st;
+    char buf[32];
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    *holder = 0;
+    if (fd < 0) return -2;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_nlink != 1) {
+        close(fd);
+        return -2;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EWOULDBLOCK) {
+            ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+            if (n > 0) { buf[n] = '\0'; *holder = (pid_t)atoi(buf); }
+            close(fd);
+            return -1;
+        }
+        close(fd);
+        return -2;
+    }
+    if (ftruncate(fd, 0) == 0) {
+        int n = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+        if (pwrite(fd, buf, (size_t)n, 0) < 0) { /* the pid is only informational */ }
+    }
+    g_lock_fd = fd;                       /* held for the life of the process */
+    return 0;
+}
+
+/* ================================ --check ================================ */
+/*
+ * Reports, without starting the UI, which probes work on this machine and the
+ * exact line that fixes each one that does not. Every fix is a FreeBSD
+ * command or loader.conf/rc.conf setting.
+ */
+static int g_chk_warn = 0, g_chk_fail = 0;
+
+static void chk(FILE *o, const char *lvl, const char *what, const char *fix) {
+    fprintf(o, "[%s] %s\n", lvl, what);
+    if (fix != NULL) fprintf(o, "       fix: %s\n", fix);
+    if (strcmp(lvl, "WARN") == 0) g_chk_warn++;
+    else if (strcmp(lvl, "FAIL") == 0) g_chk_fail++;
+}
+
+static int chk_sysctl_exists(const char *name) {
+    size_t sz = 0;
+    return sysctlbyname(name, NULL, &sz, NULL, 0) == 0;
+}
+
+static int chk_exec(const char *path) { return access(path, X_OK) == 0; }
+
+/* Counts of powerd(8) / powerd++ processes by exact ki_comm; -1 if unreadable. */
+static int chk_power_daemons(int *nd, int *ndxx) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t len = 0;
+    *nd = *ndxx = 0;
+    if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0) return -1;
+    len += len / 4 + 8 * sizeof(struct kinfo_proc);
+    struct kinfo_proc *kp = malloc(len);
+    if (kp == NULL) return -1;
+    if (sysctl(mib, 3, kp, &len, NULL, 0) != 0) { free(kp); return -1; }
+    for (size_t i = 0; i < len / sizeof(*kp); i++) {
+        int k = power_daemon_kind(kp[i].ki_comm);
+        if (k == 1) (*nd)++;
+        else if (k == 2) (*ndxx)++;
+    }
+    free(kp);
+    return 0;
+}
+
+int run_check(FILE *o) {
+    char b[256], w[320];
+    size_t sz;
+    g_chk_warn = g_chk_fail = 0;
+
+    fprintf(o, "monbsd %s configuration check\n\n", VERSION);
+
+    sz = sizeof(b); memset(b, 0, sizeof(b));
+    if (sysctlbyname("kern.osrelease", b, &sz, NULL, 0) == 0) { snprintf(w, sizeof(w), "FreeBSD %s", b); chk(o, " OK ", w, NULL); }
+    else chk(o, "FAIL", "kern.osrelease unreadable: monbsd needs FreeBSD", NULL);
+
+    sz = sizeof(b); memset(b, 0, sizeof(b));
+    int is_amd = sysctlbyname("hw.model", b, &sz, NULL, 0) == 0 && strstr(b, "AMD") != NULL;
+
+    if (g_cpuctl_fd >= 0) chk(o, " OK ", "/dev/cpuctl0 open: live frequency from APERF/MPERF", NULL);
+    else if (access("/dev/cpuctl0", F_OK) != 0)
+        chk(o, "WARN", "/dev/cpuctl0 missing: no live frequency (the cpufreq sysctl is shown instead)",
+            "kldload cpuctl && sysrc -f /boot/loader.conf cpuctl_load=YES");
+    else chk(o, "WARN", "/dev/cpuctl0 exists but monbsd could not open it (needs root at startup)",
+            "install the setuid binary: sudo make install");
+
+    if (chk_sysctl_exists("dev.cpu.0.temperature")) chk(o, " OK ", "CPU temperature sensor (dev.cpu.0.temperature)", NULL);
+    else if (is_amd) chk(o, "WARN", "no CPU temperature sensor", "kldload amdtemp && sysrc -f /boot/loader.conf amdtemp_load=YES");
+    else chk(o, "WARN", "no CPU temperature sensor", "kldload coretemp && sysrc -f /boot/loader.conf coretemp_load=YES");
+
+    if (chk_sysctl_exists("hw.acpi.thermal.tz0.temperature")) chk(o, " OK ", "ACPI thermal zone (hw.acpi.thermal.tz0)", NULL);
+    else chk(o, "INFO", "no ACPI thermal zone: the thermal state row shows the CPU sensor only", NULL);
+
+    sz = sizeof(b); memset(b, 0, sizeof(b));
+    int have_drv = sysctlbyname("dev.cpu.0.freq_driver", b, &sz, NULL, 0) == 0;
+    int hwp = have_drv && (strncmp(b, "hwpstate_intel", 14) == 0 || strncmp(b, "hwpstate_amd", 12) == 0);
+    if (have_drv) { snprintf(w, sizeof(w), "cpufreq driver: %s", b); chk(o, " OK ", w, NULL); }
+    else chk(o, "WARN", "no cpufreq driver (virtual machine or unsupported CPU): frequency control unavailable",
+            "check 'sysctl dev.cpu.0' and the machdep.hwpstate_* tunables in loader.conf(5)");
+
+    sz = sizeof(w); memset(w, 0, sizeof(w));
+    if (sysctlbyname("dev.cpu.0.freq_levels", w, &sz, NULL, 0) == 0 && strcmp(w, "0") != 0 && w[0] != '\0')
+        chk(o, " OK ", "frequency levels listed: the 'f' key can pin a frequency", NULL);
+    else if (hwp) chk(o, "INFO", "frequency is hardware-managed (no levels): use 'e' (EPP) instead of 'f'", NULL);
+    else chk(o, "INFO", "no frequency levels: the 'f' key is unavailable", NULL);
+
+    if (chk_sysctl_exists("dev.hwpstate_intel.0.epp") || chk_sysctl_exists("dev.hwpstate_amd.0.epp"))
+        chk(o, " OK ", "energy/performance preference (EPP) available: the 'e' key works", NULL);
+    else chk(o, "INFO", "no EPP node (needs Intel HWP or AMD CPPC): the 'e' key is unavailable", NULL);
+
+    int nd, ndxx;
+    if (chk_power_daemons(&nd, &ndxx) != 0) chk(o, "INFO", "could not read the process table to look for powerd", NULL);
+    else if (nd + ndxx > 1) chk(o, "WARN", "both powerd and powerd++ are running: they fight over the frequency",
+            "stop one: service powerd stop   (or: service powerdxx stop)");
+    else if (nd + ndxx == 1) chk(o, " OK ", nd ? "powerd is running" : "powerd++ is running", NULL);
+    else if (hwp) chk(o, "INFO", "no power daemon: not needed, the CPU manages its own frequency", NULL);
+    else chk(o, "WARN", "no power daemon running: the frequency will not follow load",
+            "sysrc powerd_enable=YES && service powerd start   (or pkg install powerdxx)");
+
+    int fd = open("/dev/pci", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { close(fd); chk(o, " OK ", "/dev/pci readable: PCI/PCIe enumeration", NULL); }
+    else chk(o, "WARN", "/dev/pci not readable: falling back to pciconf(8)", "check the devfs rules for /dev/pci");
+
+    if (!chk_exec("/usr/sbin/pciconf")) chk(o, "WARN", "/usr/sbin/pciconf missing: GPU names unavailable", "it is part of the FreeBSD base system");
+    if (!chk_exec("/usr/sbin/swapinfo")) chk(o, "WARN", "/usr/sbin/swapinfo missing: swap shows 0", "it is part of the FreeBSD base system");
+    if (chk_exec("/usr/local/sbin/pkg")) chk(o, " OK ", "pkg(8) found: package counts", NULL);
+    else chk(o, "INFO", "pkg(8) not bootstrapped: package/port counts show N/A", "pkg bootstrap");
+    if (chk_exec(NVIDIA_SMI_PATH)) chk(o, " OK ", "nvidia-smi found: NVIDIA utilization, VRAM, temperature", NULL);
+    else chk(o, "INFO", "nvidia-smi not found: only matters for NVIDIA GPUs (it comes with the NVIDIA driver)", NULL);
+
+    if (chk_sysctl_exists("dev.drmn.0.%parent")) chk(o, " OK ", "a drm-kmod KMS driver is attached: GPU frequency and throttle state", NULL);
+    else if (chk_sysctl_exists("dev.vgapci.0.%desc"))
+        chk(o, "INFO", "no drm-kmod driver attached to the display adapter: GPU telemetry is limited to its name",
+            "pkg install drm-kmod && sysrc kld_list+=i915kms   (amdgpu for AMD)");
+
+    if (chk_sysctl_exists("hw.acpi.battery.life")) chk(o, " OK ", "battery present", NULL);
+    else chk(o, "INFO", "no ACPI battery: the battery section shows AC power", NULL);
+
+    struct stat st;
+    if (stat(MONBSD_CTL_PATH, &st) != 0)
+        chk(o, "WARN", "control helper not installed: the e / x / p / f keys do nothing", "sudo make install");
+    else if (!(st.st_mode & S_ISUID))
+        chk(o, "WARN", "control helper is not setuid: the control keys will be refused", "sudo make install");
+    else {
+        int ok = getuid() == 0 || getgid() == st.st_gid;
+        gid_t groups[NGROUPS_MAX + 1];
+        int n = ok ? 0 : getgroups(NGROUPS_MAX, groups);
+        for (int i = 0; i < n && !ok; i++) ok = groups[i] == st.st_gid;
+        struct group *gr = getgrgid(st.st_gid);
+        const char *gname = gr != NULL ? gr->gr_name : "?";
+        if (ok) { snprintf(w, sizeof(w), "control helper installed; you are in group %s", gname); chk(o, " OK ", w, NULL); }
+        else {
+            snprintf(w, sizeof(w), "control helper installed but you are not in group %s: the control keys will be refused", gname);
+            snprintf(b, sizeof(b), "pw groupmod %s -m <your-login>   (then log in again)", gname);
+            chk(o, "WARN", w, b);
+        }
+    }
+
+    fprintf(o, "\n%d warning(s), %d failure(s)\n", g_chk_warn, g_chk_fail);
+    return g_chk_fail ? 1 : 0;
+}
+
+static void usage(FILE *o) {
+    fprintf(o,
+        "usage: monbsd [-c | --check] [-h | --help] [-V | --version] [--no-lock]\n"
+        "  -c, --check    check this system's dependencies and print the fix for each gap\n"
+        "  -V, --version  print the version\n"
+        "  --no-lock      allow a second instance (normally one per user)\n"
+        "keys: q quit  e EPP  x Cx limit  f pin frequency  p powerd mode (f, p ask twice)\n");
+}
+
 /* ================================ main ================================ */
 /*
  * Resolves the invoking (pre-sudo) user's home directory and its mount
@@ -2040,7 +2449,15 @@ void render(struct mon_data *d) {
  * pressed. Must run before enable_raw_mode()/gather_data() so that
  * privilege-sensitive setup (env sanitization) happens first.
  */
-int main() {
+int main(int argc, char **argv) {
+    int opt_check = 0, opt_nolock = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(stdout); return 0; }
+        else if (strcmp(argv[i], "-V") == 0 || strcmp(argv[i], "--version") == 0) { printf("monbsd %s\n", VERSION); return 0; }
+        else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--check") == 0) opt_check = 1;
+        else if (strcmp(argv[i], "--no-lock") == 0) opt_nolock = 1;
+        else { fprintf(stderr, "monbsd: unknown option '%s'\n", argv[i]); usage(stderr); return 64; }
+    }
     char resolved_home[MAXPATHLEN] = "";
     char resolved_home_dir[MAXPATHLEN] = "";
     {
@@ -2123,51 +2540,65 @@ int main() {
     }
 #endif
 
+    if (opt_check) return run_check(stdout);
+
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fprintf(stderr, "monbsd: stdin and stdout must be a terminal\n");
         exit(1);
     }
 
+    if (!opt_nolock) {
+        char lockpath[64];
+        pid_t holder;
+        snprintf(lockpath, sizeof(lockpath), "/tmp/monbsd.%u.lock", (unsigned)getuid());
+        int lr = acquire_instance_lock(lockpath, &holder);
+        if (lr == -1) {
+            if (holder > 0) fprintf(stderr, "monbsd: already running (pid %d); use --no-lock to start another\n", (int)holder);
+            else fprintf(stderr, "monbsd: already running; use --no-lock to start another\n");
+            exit(1);
+        }
+    }
+
     struct mon_data d = {0};
     strlcpy(d.home_path, resolved_home, sizeof(d.home_path));
     strlcpy(d.home_dir, resolved_home_dir, sizeof(d.home_dir));
-    enable_raw_mode();
-    signal(SIGWINCH, handle_sigwinch);
-    {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = handle_exit_signal;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = 0;    /* no SA_RESTART: let usleep()/read() return early */
-        sigaction(SIGINT, &sa, NULL);
-        sigaction(SIGTERM, &sa, NULL);
-        sigaction(SIGHUP, &sa, NULL);
-    }
+    static char outbuf[1 << 16];
+    setvbuf(stdout, outbuf, _IOFBF, sizeof(outbuf));   /* one write(2) per frame: no tearing */
+    install_signal_handlers();
     get_terminal_size();
-    clear_screen();
+    enable_raw_mode();
     while (1) {
-        if (exit_signo != 0) { clear_screen(); exit(128 + exit_signo); }
+        if (exit_signo != 0) exit(128 + exit_signo);
         if (resize_pending) { get_terminal_size(); resize_pending = 0; clear_screen(); }
         gather_data(&d);
+        __atomic_add_fetch(&tick_count, 1, __ATOMIC_RELEASE);
         printf("\033[?2026h");  // Begin synchronized update
-        printf("\033[?25l");    // Hide cursor during redraw
-        render(&d);
-        move_cursor(term_height, 1);
-        printf("%*s", term_width, "");
-        move_cursor(term_height, 1);
-        printf(" 'q' quit | 'e' EPP | 'x' Cx | 'f' freq | 'p' powerd | %s | Tick: %u", VERSION, ++tick_count);
-        if (g_ctl_msg_until > tick_count && g_ctl_msg[0]) printf(" | %s", g_ctl_msg);
-        printf("\033[?25h");    // Show cursor
+        if (term_width < MIN_W || term_height < MIN_H) {
+            draw_too_small();
+        } else {
+            char foot[512];
+            render(&d);
+            build_footer(foot, sizeof(foot), term_width);
+            move_cursor(term_height, 1);
+            printf("%s", foot);
+        }
         printf("\033[?2026l");  // End synchronized update
         fflush(stdout);
-        char c;
-        if (read(STDIN_FILENO, &c, 1) > 0) {
-            if (c == 'q' || c == 'Q' || c == 3) { clear_screen(); exit(0); }
-            else if (c == 'e' || c == 'E') ctl_cycle_epp(&d);
-            else if (c == 'x' || c == 'X') ctl_cycle_cx(&d);
-            else if (c == 'p' || c == 'P') ctl_cycle_powerd(&d);
-            else if (c == 'f' || c == 'F') ctl_cycle_freq(&d);
+        if (ferror(stdout)) exit(1);        /* the terminal went away */
+
+        unsigned char kb[64];
+        ssize_t nr;
+        int cmd = 0, quit = 0;
+        key_reset();
+        for (int reads = 0; reads < 16 && !quit && (nr = read(STDIN_FILENO, kb, sizeof(kb))) > 0; reads++) {
+            for (ssize_t i = 0; i < nr; i++) {
+                int k = key_feed(kb[i]);
+                if (k == 'q' || k == 'Q' || k == 3) { quit = 1; break; }
+                if (k != 0 && cmd == 0) cmd = k;        /* one command per frame; type-ahead is dropped */
+            }
         }
+        if (quit) exit(0);
+        if (cmd != 0) handle_command(&d, cmd);
         usleep(100000);
     }
     return 0;

@@ -116,6 +116,7 @@ monbsd side:
 | powerd fights a manual frequency | helper refuses (75) and monbsd explains |
 | Powerd killed, restart fails → no power management | helper restarts via the same flags it was started with where discoverable; on failure exits non-zero and monbsd shows "powerd NOT running" prominently |
 | Performance EPP left on battery | UI shows EPP + AC line permanently (already implemented in 0.2.0) |
+| Two helpers at once (two monbsd, or a stray script) racing a powerd restart or EPP fan-out | helper takes `flock(LOCK_EX\|LOCK_NB)` on `/var/run/monbsd-ctl.lock` (O_NOFOLLOW, regular file, one link) after the group check; a second caller exits 75 "busy"; the kernel drops the lock on exit, so a crash leaves nothing stale |
 | Stale helper after upgrade | helper prints its version; monbsd refuses on mismatch |
 | Setuid unwanted | the helper is installed by `make install`; it is only usable by group wheel (`CTL_GROUP`), and monbsd works unchanged without it (`make install-user`) |
 
