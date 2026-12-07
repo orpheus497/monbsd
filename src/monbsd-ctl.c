@@ -352,7 +352,7 @@ static int pd_start(const char *path, char *const argv[], pid_t old) {
     struct timespec ts = {0, 100000000};
     double deadline = mono_now() + PD_START_SECS;
     struct pd_found f;
-    int status, reaped = 0;
+    int status, reaped = 0, stable = 0;
     pid_t pid = fork();
 
     if (pid == -1) return 0;
@@ -382,10 +382,26 @@ static int pd_start(const char *path, char *const argv[], pid_t old) {
                 return 0;
             }
         }
-        /* Only after the launcher has exited 0 (daemon() detaches by exiting the
-         * parent): until then the process found may still be starting up. */
-        if (reaped && pd_find(&f) == PD_OK && f.pid != old) return 1;
+        /* A daemonizing launcher (the default) exits 0 once the daemon has
+         * detached: only then is the process found known to have finished
+         * starting. A daemon kept in the foreground (-f under daemon(8), say)
+         * never exits: accept the launched pid itself once it has been seen
+         * alive on three consecutive polls (~300 ms). */
+        if (pd_find(&f) == PD_OK && f.pid != old) {
+            if (reaped) return 1;
+            if (f.pid == pid && ++stable >= 3) return 1;
+        } else {
+            stable = 0;
+        }
         nanosleep(&ts, NULL);
+    }
+    if (!reaped) {                       /* never leave a half-started duplicate for the rollback to collide with */
+        kill(pid, SIGTERM);
+        for (int i = 0; i < 20; i++) {   /* bounded: never hang the helper */
+            struct timespec w = {0, 50000000};
+            if (waitpid(pid, &status, WNOHANG) != 0) break;
+            nanosleep(&w, NULL);
+        }
     }
     return 0;
 }

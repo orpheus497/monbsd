@@ -15,6 +15,11 @@ All notable changes to `monbsd` will be documented in this file.
 - New `tests/test_battery_logic.c` (a failed read between two good ones, hold expiry, the single-bit states). The
   development shim had `NOT_PRESENT` as `0xff`, which hid the bug; it now matches the kernel header.
 
+### Fixed (full-PR review)
+- powerd restart: a daemon kept in the foreground (never exits its launcher) is accepted once its pid is seen alive
+  on three polls; a launcher that never became a daemon is terminated before the rollback, so the rollback cannot
+  start a duplicate.
+
 ### Fixed (remaining review items)
 - powerd restart replaces earlier `-a`/`-b` options instead of accumulating them, and succeeds only after the launcher exited 0.
 - `pd_find` counts only candidates with a trusted executable path, so a stray root-owned `powerd` elsewhere no longer blocks the real one.
