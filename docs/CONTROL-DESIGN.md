@@ -117,7 +117,7 @@ monbsd side:
 | Powerd killed, restart fails → no power management | helper restarts via the same flags it was started with where discoverable; on failure exits non-zero and monbsd shows "powerd NOT running" prominently |
 | Performance EPP left on battery | UI shows EPP + AC line permanently (already implemented in 0.2.0) |
 | Stale helper after upgrade | helper prints its version; monbsd refuses on mismatch |
-| Setuid unwanted | feature absent unless `make install-ctl` is run; monbsd works unchanged |
+| Setuid unwanted | the helper is installed by `make install`; it is only usable by group wheel (`CTL_GROUP`), and monbsd works unchanged without it (`make install-user`) |
 
 ## 6. Test plan
 

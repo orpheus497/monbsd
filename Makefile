@@ -69,26 +69,20 @@ uninstall-user:
 		echo "\$$HOME is not set or empty; skipping user uninstall."; \
 	fi
 
-.PHONY: all clean install uninstall install-user uninstall-user install-ctl uninstall-ctl tests bench check purge
+.PHONY: all clean install uninstall install-user uninstall-user tests bench check purge
 
-install: ${TARGET}
+install: ${TARGET} ${CTL}
 	mkdir -p ${BINDIR}
 	mkdir -p ${MANDIR}
+	mkdir -p ${LIBEXECDIR}
 	install -m 4755 -o root -g wheel ${TARGET} ${BINDIR}/${TARGET}
+	install -m 4750 -o root -g ${CTL_GROUP} ${CTL} ${LIBEXECDIR}/${CTL}
 	install -m 444 monbsd.8 ${MANDIR}/monbsd.8
 	@echo "monbsd installed to ${BINDIR}/${TARGET} with setuid root."
+	@echo "${CTL} installed to ${LIBEXECDIR}/${CTL} (setuid root, group ${CTL_GROUP})."
 	@echo "Man page installed to ${MANDIR}/monbsd.8."
 
 uninstall:
 	rm -f ${BINDIR}/${TARGET}
-	rm -f ${MANDIR}/monbsd.8
-
-# Optional setuid helper that lets the unprivileged monbsd change EPP / Cx.
-# Mode 4750 root:${CTL_GROUP}: only members of that group can execute it.
-install-ctl: ${CTL}
-	mkdir -p ${LIBEXECDIR}
-	install -m 4750 -o root -g ${CTL_GROUP} ${CTL} ${LIBEXECDIR}/${CTL}
-	@echo "${CTL} installed to ${LIBEXECDIR}/${CTL} (setuid root, group ${CTL_GROUP})."
-
-uninstall-ctl:
 	rm -f ${LIBEXECDIR}/${CTL}
+	rm -f ${MANDIR}/monbsd.8

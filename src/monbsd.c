@@ -953,7 +953,7 @@ static void ctl_report(const char *what, int rc) {
     case 77:  why = "not permitted (need group wheel)"; break;
     case 71:  why = "FAILED: no power daemon running, start it manually"; break;
     case 78:  why = "refused (power daemon running/several/on a terminal)"; break;
-    case 127: why = "monbsd-ctl not installed (make install-ctl)"; break;
+    case 127: why = "monbsd-ctl not installed (sudo make install)"; break;
     default:  why = "helper failed or timed out"; break;
     }
     snprintf(m, sizeof(m), "%s: %s", what, why);

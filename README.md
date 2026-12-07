@@ -37,18 +37,12 @@ make
 sudo make install
 ```
 
-This installs the binary to `/usr/local/bin/monbsd` setuid root. That privilege is only needed to open `/dev/cpuctl0` at startup; the program drops privileges before the UI starts.
+This one command installs everything: `/usr/local/bin/monbsd`, the control helper `/usr/local/libexec/monbsd-ctl` and the man page. Then just run `monbsd`; the `e` / `x` / `p` / `f` keys (EPP, Cx limit, powerd mode, pinned frequency) work out of the box for members of group `wheel` (use `sudo make install CTL_GROUP=operator` for another group). monbsd is setuid root only to open `/dev/cpuctl0` at startup and drops privileges before the UI starts; the helper is a separate setuid binary that accepts only a fixed set of validated requests. Remove everything with `sudo make uninstall`.
 
-For a per-user install without setuid (reduced telemetry):
+For a per-user install without root (read-only monitoring, no control keys, reduced telemetry):
 
 ```bash
 make install-user
-```
-
-Optional control helper (lets `e` / `x` / `p` / `f` change EPP, the Cx limit, the powerd mode and the pinned frequency; members of group `wheel` only, override with `make CTL_GROUP=operator`):
-
-```bash
-sudo make install-ctl
 ```
 
 This installs to `~/.local/bin/monbsd`. Remove it with `make uninstall-user`.
@@ -74,7 +68,7 @@ Press `q` to exit. With the control helper installed: `e` cycles EPP, `x` cycles
 - **Thermals:** "State" compares the hottest ACPI thermal zone with its own trip points; "TCC tripped" is the sticky `dev.cpu.0.coretemp.throttle_log` flag.
 - **PCI / PCIe:** counts come from `PCIOCGETCONF` on `/dev/pci` (all PCI domains); "PCIe Links" shows functions with a PCI Express capability and how many have ASPM enabled. If `/dev/pci` cannot be queried, `pciconf -l` is used and the PCIe row is omitted.
 - **GPU telemetry:** The program enumerates GPUs from `pciconf -lv`. NVIDIA devices get temperature, utilization, and VRAM data through `nvidia-smi` when available. Intel GPUs report requested/actual/maximum frequency and the throttle flag from drm-kmod's linuxkpi sysfs sysctls (`sys.class.drm.cardN.*`), matched to the PCI device through `dev.drmn.N.%parent`; with no KMS driver loaded the row says so. AMD GPUs currently show model and driver state only.
-- **Control (optional):** monbsd itself never writes sysctls. With the optional setuid helper installed (`sudo make install-ctl`, mode 4750 root:wheel), `e` steps the energy/performance preference through 0/64/128/255 on all CPUs (Intel HWP or AMD CPPC) and `x` steps the deepest allowed C-state. The helper accepts only those two verbs, validates every argument and logs each request to syslog. Changes are runtime-only; persist them in `sysctl.conf`/`loader.conf`. See `docs/CONTROL-DESIGN.md`.
+- **Control (optional):** monbsd itself never writes sysctls. With the helper that `sudo make install` installs (mode 4750 root:wheel), `e` steps the energy/performance preference through 0/64/128/255 on all CPUs (Intel HWP or AMD CPPC) and `x` steps the deepest allowed C-state. The helper accepts only those two verbs, validates every argument and logs each request to syslog. Changes are runtime-only; persist them in `sysctl.conf`/`loader.conf`. See `docs/CONTROL-DESIGN.md`.
 
 ## Development
 

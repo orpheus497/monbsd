@@ -18,7 +18,7 @@
  * no passive-cooling switch, no AMD desired_performance.
  *
  * Install: mode 4750, owner root, group wheel (see the Makefile's
- * install-ctl). Authorization is the file mode plus a membership check on
+ * install target). Authorization is the file mode plus a membership check on
  * MONBSD_CTL_GROUP below, as defence in depth.
  *
  * Hygiene for a setuid program: the environment is cleared, descriptors

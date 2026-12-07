@@ -4,6 +4,10 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- `sudo make install` now installs monbsd, the control helper and the man page in one step
+  (`install-ctl` / `uninstall-ctl` are gone); `sudo make uninstall` removes all of it.
+
 ### Fixed (review of the control helper)
 - `monbsd-ctl` ignores SIGINT/SIGHUP/SIGTERM/SIGQUIT so Ctrl+C or a closed terminal
   cannot kill it between stopping and restarting powerd; the restarted daemon gets default
@@ -87,7 +91,7 @@ Compatibility release for current FreeBSD (kernel/driver sources of
   tests against a faked kernel interface.
 
 ### Added (control)
-- Optional setuid helper `monbsd-ctl` (`make install-ctl`, mode 4750 root:wheel) and
+- Optional setuid helper `monbsd-ctl` (installed by `make install`, mode 4750 root:wheel) and
   monbsd keys `e` (EPP presets 0/64/128/255 on all CPUs) and `x` (Cx limit). Closed verb set,
   strict argument parsing, cleared environment, syslog audit. Design and source citations:
   `docs/CONTROL-DESIGN.md`. Tests: `test_ctl_logic`, `test_ctl_client`.

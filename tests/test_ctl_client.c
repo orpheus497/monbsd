@@ -59,7 +59,7 @@ int main(void) {
 
     ctl_report("EPP 64", 0);  CHECK(strstr(g_ctl_msg, "applied"), "report 0");
     ctl_report("EPP 64", 77); CHECK(strstr(g_ctl_msg, "wheel"), "report 77 mentions group");
-    ctl_report("EPP 64", 127); CHECK(strstr(g_ctl_msg, "install-ctl"), "report 127 mentions install");
+    ctl_report("EPP 64", 127); CHECK(strstr(g_ctl_msg, "make install"), "report 127 mentions install");
     ctl_report("EPP 64", 69); CHECK(strstr(g_ctl_msg, "not available"), "report 69");
 
     /* EPP cycling: 64 -> 128, 255 -> wraps to 0, unavailable (-1) -> no call */
