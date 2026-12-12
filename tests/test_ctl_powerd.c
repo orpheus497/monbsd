@@ -148,7 +148,8 @@ int execv(const char *path, char *const argv[]) {
         }
         fprintf(f, "%s|", path);
         for (int i = 0; argv[i]; i++) fprintf(f, "%s%s", i ? " " : "", argv[i]);
-        fprintf(f, "|cwd=%s|um=%03o|ign=%d\n", cwd, (unsigned)um, ign);
+        fprintf(f, "|cwd=%s|um=%03o|ign=%d%s\n", cwd, (unsigned)um, ign,
+                getsid(0) == getpid() ? "" : "|not-a-session-leader");   /* setsid() must have run */
         fclose(f);
     }
     _exit(0);
@@ -243,6 +244,18 @@ int main(void) {
     CHECK(do_powerd("max") == EX_OK, "restart with -P whose operand starts with -b");
     CHECK(has_line(0, "/usr/sbin/powerd|powerd -P -battery.pid -p 100 -a max -b max|cwd=/|um=022|ign=0"),
           "-battery.pid stays the operand of -P; only the real -a is replaced");
+
+    /* ---- grouped flags and powerd++ long options carry their values too ---- */
+    reset(); seen_execs = 0;
+    add(321, "powerd", 0, (uint64_t)NODEV, "/usr/sbin/powerd", ARGS("powerd\0-vP\0-a.pid\0-p\0" "100"));
+    CHECK(do_powerd("min") == EX_OK, "restart with -vP whose value starts with -a");
+    CHECK(has_line(0, "/usr/sbin/powerd|powerd -vP -a.pid -p 100 -a min -b min|cwd=/|um=022|ign=0"),
+          "grouped flags: the pidfile value is kept whole");
+    reset(); seen_execs = 0;
+    add(321, "powerd++", 0, (uint64_t)NODEV, "/usr/local/sbin/powerd++", ARGS("powerd++\0--pid\0-b.pid\0-F\0-1:2000\0-Pfile"));
+    CHECK(do_powerd("max") == EX_OK, "powerd++ long and F options with separate values");
+    CHECK(has_line(0, "/usr/local/sbin/powerd++|powerd++ --pid -b.pid -F -1:2000 -Pfile -a max -b max|cwd=/|um=022|ign=0"),
+          "powerd++ values kept, attached short value left alone");
 
     /* ---- an impostor beside the real daemon does not make it "several" ---- */
     reset(); seen_execs = 0; GOOD;

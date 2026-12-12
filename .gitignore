@@ -5,3 +5,9 @@
 !/tests/test_*.c
 /benchmarks/bench*
 !/benchmarks/bench*.c
+
+# Left behind by 'make check' (tests/test_ctl_*)
+/monbsd_test_ctl.lock
+/monbsd_fake_ctl.sh
+/monbsd_fake_ctl.log
+/monbsd_exec.log

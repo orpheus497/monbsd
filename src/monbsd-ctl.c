@@ -453,6 +453,33 @@ static int pd_start(const char *path, char *const argv[], pid_t old) {
     return 0;
 }
 
+/*
+ * Whether option token t takes the NEXT token as its value, so that value is
+ * copied as is and never mistaken for an option of its own (powerd -P
+ * -battery.pid is a pidfile, not -b). Short options that take a value, from
+ * powerd.c's getopt string "a:b:i:m:M:Nn:p:P:r:s:v" and powerd++'s
+ * PARAMETERS table (src/powerd++.cpp: also F A B H t); flags may be grouped
+ * before them (-vP file). powerd++ long options with a value, written
+ * without '=', also take the next token.
+ */
+static int pd_takes_operand(const char *t) {
+    static const char *const longs[] = {
+        "ac", "batt", "unknown", "min", "max", "min-ac", "max-ac", "min-batt", "max-batt",
+        "freq-range", "freq-range-ac", "freq-range-batt", "hitemp-range", "temperature",
+        "poll", "samples", "pid", NULL
+    };
+    if (t[0] != '-' || t[1] == '\0') return 0;
+    if (t[1] == '-') {
+        if (t[2] == '\0' || strchr(t, '=') != NULL) return 0;    /* "--" or --name=value */
+        for (int i = 0; longs[i] != NULL; i++)
+            if (strcmp(t + 2, longs[i]) == 0) return 1;
+        return 0;
+    }
+    for (const char *c = t + 1; *c != '\0'; c++)
+        if (strchr("abimMnpPrsFABHt", *c) != NULL) return c[1] == '\0';   /* value attached or next */
+    return 0;                                         /* flags only (-v, -N, -f) */
+}
+
 static int do_powerd(const char *mode) {
     static struct pd_found f;
     char *tok[PD_MAXARGS + 4], *nargv[PD_MAXARGS + 6], *oargv[PD_MAXARGS + 2];
@@ -476,19 +503,18 @@ static int do_powerd(const char *mode) {
     oargv[no++] = base;                              /* rollback: the original arguments */
     nargv[nn++] = base;                              /* new: the original, then the mode */
     for (int i = 1; i < n; i++) {
-        /* Options taking an operand (powerd.c getopt "a:b:i:m:M:Nn:p:P:r:s:v").
-         * The operand of an unrelated option (e.g. -P -battery.pid) is copied
-         * verbatim and never mistaken for a mode option. */
-        int c = tok[i][0] == '-' ? tok[i][1] : 0;
-        int mode_opt = c == 'a' || c == 'b';
-        int other_arg = c != 0 && strchr("imMnpPrs", c) != NULL;
+        /* The value of any option that takes one (pd_takes_operand) is copied
+         * with it, whatever it looks like (-P -battery.pid, -vP -a.pid,
+         * --pid -b.pid), and never mistaken for a mode option. */
+        int mode_opt = tok[i][0] == '-' && (tok[i][1] == 'a' || tok[i][1] == 'b');
+        int operand = pd_takes_operand(tok[i]) && i + 1 < n;
         oargv[no++] = tok[i];                        /* rollback keeps everything */
-        if ((mode_opt || other_arg) && tok[i][2] == '\0' && i + 1 < n) oargv[no++] = tok[i + 1];
+        if (operand) oargv[no++] = tok[i + 1];
         /* The new list drops any earlier -a/-b (value separate or attached) so
          * repeated mode changes do not grow it past the token limit. */
-        if (mode_opt) { if (tok[i][2] == '\0') i++; continue; }
+        if (mode_opt) { if (operand) i++; continue; }
         nargv[nn++] = tok[i];
-        if (other_arg && tok[i][2] == '\0' && i + 1 < n) nargv[nn++] = tok[++i];
+        if (operand) nargv[nn++] = tok[++i];
     }
     oargv[no] = NULL;
     nargv[nn++] = (char *)"-a"; nargv[nn++] = (char *)mode;

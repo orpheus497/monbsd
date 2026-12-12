@@ -11,6 +11,11 @@ All notable changes to `monbsd` will be documented in this file.
   controlling tty and is no longer rejected by the tty check.
 - `monbsd-ctl`: the operand of an unrelated option (`-P -battery.pid`) is
   copied verbatim and is not mistaken for a `-a`/`-b` mode option.
+  This now also covers grouped flags (`-vP file`), powerd++'s value options
+  (`-F`, `-A`, `-B`, `-H`, `-t`) and its long options written without `=`
+  (`--pid file`).
+- Tests: the lock file `make check` leaves in the source tree is no longer
+  committed, and the test leftovers are listed in `.gitignore`.
 - Battery: a transient failure of an existing `hw.acpi.battery.state` node
   keeps the last good state (including Critical) for the hold period; the
   life-only inference applies only when that node is absent.
