@@ -1,7 +1,7 @@
 /*
  * Logic test for src/monbsd-ctl.c against a fake sysctl table: argument
  * validation (including hostile strings), per-CPU EPP fan-out, driver
- * selection from dev.cpu.0.freq_driver, AMD-without-CPPC and error mapping,
+ * selection from dev.cpufreq.0.freq_driver, AMD-without-CPPC and error mapping,
  * Cx string handling. No privilege or hardware needed.
  * Exit codes: 0 ok, 1 failure.
  */
@@ -114,7 +114,7 @@ int main(void) {
 
     /* ---- EPP: Intel, 4 CPUs -> exactly four writes, nothing past the last unit ---- */
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
     for (int i = 0; i < 4; i++) {
         static char nm[4][40];
         snprintf(nm[i], sizeof(nm[i]), "dev.hwpstate_intel.%d.epp", i);
@@ -123,26 +123,33 @@ int main(void) {
     CHECK(do_epp(128, &n) == EX_OK && n == 4 && nwlog == 4, "Intel EPP written on all 4 CPUs");
     CHECK(strcmp(wlog[0], "dev.hwpstate_intel.0.epp=128") == 0 && strcmp(wlog[3], "dev.hwpstate_intel.3.epp=128") == 0, "EPP names and values");
 
+    /* ---- EPP: the driver name lives on the cpufreq device (kern_cpu.c);
+     * a dev.cpu.0.freq_driver node is never consulted ---- */
+    reset();
+    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_w("dev.hwpstate_intel.0.epp", 0);
+    CHECK(do_epp(50, &n) == EX_UNAVAILABLE && nwlog == 0, "driver read from dev.cpufreq.0, not dev.cpu.0");
+
     /* ---- EPP: AMD with CPPC ---- */
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_amd0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_amd0");
     add_w("dev.hwpstate_amd.0.epp", 0);
     CHECK(do_epp(0, &n) == EX_OK && n == 1 && strcmp(wlog[0], "dev.hwpstate_amd.0.epp=0") == 0, "AMD CPPC EPP");
 
     /* ---- EPP scale: the kernel's own description decides the upper bound ---- */
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
     add_w("dev.hwpstate_intel.0.epp", 0);
     g_descr = "Efficiency/Performance Preference (range from 0, most performant, through 100, most efficient)";
     CHECK(do_epp(128, &n) == EX_USAGE && nwlog == 0, "14.x/15.0 scale (0-100): 128 refused, nothing written");
     CHECK(do_epp(100, &n) == EX_OK && nwlog == 1, "14.x/15.0 scale: 100 accepted");
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
     add_w("dev.hwpstate_intel.0.epp", 0);
     g_descr = "Efficiency/Performance Preference (range from 0, most performant, through 255, most efficient)";
     CHECK(do_epp(128, &n) == EX_OK && nwlog == 1, "main scale (0-255): 128 accepted");
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_amd0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_amd0");
     add_w("dev.hwpstate_amd.0.epp", 0);
     g_descr = "Efficiency/Performance Preference (from 0, most performant, to 255, most efficient)";
     CHECK(do_epp(255, &n) == EX_OK && nwlog == 1, "AMD CPPC description (\"to 255\") understood");
@@ -150,56 +157,56 @@ int main(void) {
 
     /* ---- EPP: AMD Cool'n'Quiet (no epp node) -> unavailable, no write ---- */
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_amd0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_amd0");
     CHECK(do_epp(64, &n) == EX_UNAVAILABLE && nwlog == 0, "AMD without CPPC: unavailable");
 
     /* ---- EPP: other drivers are never touched ---- */
     reset();
-    add_s("dev.cpu.0.freq_driver", "est0");
+    add_s("dev.cpufreq.0.freq_driver", "est0");
     CHECK(do_epp(64, &n) == EX_UNAVAILABLE && nwlog == 0, "est(4): unavailable");
     /* even if a writable AMD/Intel node exists, the owning driver decides */
     reset();
-    add_s("dev.cpu.0.freq_driver", "est0");
+    add_s("dev.cpufreq.0.freq_driver", "est0");
     add_w("dev.hwpstate_amd.0.epp", 0);
     add_w("dev.hwpstate_intel.0.epp", 0);
     CHECK(do_epp(64, &n) == EX_UNAVAILABLE && nwlog == 0, "driver mismatch: existing nodes untouched");
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_amd0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_amd0");
     add_w("dev.hwpstate_intel.0.epp", 0);
     CHECK(do_epp(64, &n) == EX_UNAVAILABLE && nwlog == 0, "AMD driver never writes Intel nodes");
     reset();
     CHECK(do_epp(64, &n) == EX_UNAVAILABLE, "no cpufreq driver: unavailable");
     /* a driver string that merely starts like ours but is longer is still ours by prefix: unit digits only follow */
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
     add_w("dev.hwpstate_intel.0.epp", ENODEV);
     CHECK(do_epp(64, &n) == EX_UNAVAILABLE, "ENODEV (no EPP/EPB support) -> unavailable");
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
     add_w("dev.hwpstate_intel.0.epp", EPERM);
     CHECK(do_epp(64, &n) == EX_NOPERM, "EPERM -> no permission");
     /* second CPU fails: partial write reported, not hidden */
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
     add_w("dev.hwpstate_intel.0.epp", 0);
     add_w("dev.hwpstate_intel.1.epp", EIO);
     CHECK(do_epp(64, &n) == EX_TEMPFAIL && n == 1, "mid-way failure is reported with count");
 
     /* ---- EPP: a missing unit in the middle is skipped, and a shortfall is reported ---- */
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
     add_i("kern.smp.maxid", 3); add_i("kern.smp.cpus", 4);
     add_w("dev.hwpstate_intel.0.epp", 0); add_w("dev.hwpstate_intel.1.epp", 0);
     add_w("dev.hwpstate_intel.3.epp", 0);                       /* unit 2 missing */
     CHECK(do_epp(64, &n) == EX_TEMPFAIL && n == 3 && strcmp(wlog[2], "dev.hwpstate_intel.3.epp=64") == 0,
           "gap skipped, units after it still written, shortfall reported");
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
     add_i("kern.smp.maxid", 1); add_i("kern.smp.cpus", 2);
     add_w("dev.hwpstate_intel.0.epp", 0); add_w("dev.hwpstate_intel.1.epp", 0);
     CHECK(do_epp(64, &n) == EX_OK && n == 2, "every running CPU written -> ok");
     reset();
-    add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    add_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
     add_w("dev.hwpstate_intel.0.epp", 0); add_w("dev.hwpstate_intel.1.epp", 0);
     add_w("dev.hwpstate_intel.3.epp", 0);
     CHECK(do_epp(64, &n) == EX_OK && n == 2, "kernel gives no CPU count: old behaviour, stop at first gap");
@@ -215,7 +222,7 @@ int main(void) {
     {
         deny_group = 0;
         reset();
-        add_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+        add_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
         add_w("dev.hwpstate_intel.0.epp", 0);
         add_w("hw.acpi.cpu.cx_lowest", 0);
         CHECK(run_main(NULL, NULL, NULL) == EX_USAGE, "no verb -> usage");

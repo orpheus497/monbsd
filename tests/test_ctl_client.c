@@ -18,6 +18,19 @@
 #undef main
 
 static int failures;
+
+/* The f key reads dev.cpu.0.freq live before choosing the next level; this
+ * fake answers it (in MHz) when g_live_mhz > 0 and reports every other node,
+ * and an unset frequency, as absent, so the test never reads the host. */
+static int g_live_mhz;
+int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, const void *newp, size_t newlen) {
+    (void)newp; (void)newlen;
+    if (strcmp(name, "dev.cpu.0.freq") == 0 && g_live_mhz > 0 && oldp != NULL && *oldlenp >= sizeof(int)) {
+        memcpy(oldp, &g_live_mhz, sizeof(int)); *oldlenp = sizeof(int); return 0;
+    }
+    errno = ENOENT;
+    return -1;
+}
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); failures++; } } while (0)
 
 static void write_file(const char *path, const char *text, int mode) {
@@ -130,10 +143,17 @@ int main(void) {
         fake("exit 0"); unlink("./monbsd_fake_ctl.log");
         memset(&d, 0, sizeof(d));
         strlcpy(d.freq_levels, "3600/45000 2800/30000 1200/-1", sizeof(d.freq_levels));
-        d.cpu_freq_ghz = 3.6; ctl_cycle_freq(&d); CHECK(last_call_is("freq 2800"), "3600 -> 2800");
-        d.cpu_freq_ghz = 2.8; ctl_cycle_freq(&d); CHECK(last_call_is("freq 1200"), "2800 -> 1200");
-        d.cpu_freq_ghz = 1.2; ctl_cycle_freq(&d); CHECK(last_call_is("freq 3600"), "lowest wraps to highest");
-        d.cpu_freq_ghz = 2.7; ctl_cycle_freq(&d); CHECK(last_call_is("freq 1200"), "off-level current snaps to nearest");
+        g_live_mhz = 3600; ctl_cycle_freq(&d); CHECK(last_call_is("freq 2800"), "3600 -> 2800");
+        g_live_mhz = 2800; ctl_cycle_freq(&d); CHECK(last_call_is("freq 1200"), "2800 -> 1200");
+        g_live_mhz = 1200; ctl_cycle_freq(&d); CHECK(last_call_is("freq 3600"), "lowest wraps to highest");
+        g_live_mhz = 2700; ctl_cycle_freq(&d); CHECK(last_call_is("freq 1200"), "off-level current snaps to nearest");
+        /* a quick second press: the cached reading still says 3600 but the
+         * kernel already runs at 2800, so the next level is 1200 */
+        d.cpu_freq_ghz = 3.6; g_live_mhz = 2800; ctl_cycle_freq(&d);
+        CHECK(last_call_is("freq 1200") && d.cpu_freq_ghz > 2.79 && d.cpu_freq_ghz < 2.81, "live reading wins over the cached one");
+        /* an unreadable frequency: no step from the stale cached value */
+        int nbefore = ncalls(); d.cpu_freq_ghz = 3.6; g_live_mhz = 0; ctl_cycle_freq(&d);
+        CHECK(ncalls() == nbefore && strstr(g_ctl_msg, "unavailable"), "unreadable frequency: helper not called");
         before = ncalls(); d.powerd_running = 1; ctl_cycle_freq(&d);
         CHECK(ncalls() == before && strstr(g_ctl_msg, "stop powerd"), "powerd running: helper not called");
         d.powerd_running = 0; d.freq_levels[0] = '\0'; ctl_cycle_freq(&d);

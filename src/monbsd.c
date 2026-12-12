@@ -186,7 +186,8 @@ struct mon_data {
     double tz_temp;           /* hottest ACPI thermal zone (-1 = none) */
     double tz_psv, tz_hot, tz_crt;   /* that zone's trip points (-1 = unset) */
     char thermal_state[32];
-    char cpufreq_driver[32];  /* dev.cpu.0.freq_driver, e.g. "hwpstate_intel0" */
+    char cpufreq_driver[32];  /* dev.cpufreq.0.freq_driver, e.g. "hwpstate_intel0" (kern_cpu.c puts it on
+                               * the cpufreq device, not on dev.cpu.0 like freq/freq_levels) */
     int epp;                  /* energy/performance preference, -1 = n/a */
     int epp_max;              /* top of its scale: 100 (14.x/15.0) or 255 (main) */
     int cx_count;             /* C-states in dev.cpu.0.cx_supported (0 = unknown) */
@@ -1051,7 +1052,7 @@ static int epp_range_max(const char *node) {
 
 static void read_cpufreq_policy(struct mon_data *d) {
     size_t size = sizeof(d->cpufreq_driver);
-    if (sysctlbyname("dev.cpu.0.freq_driver", d->cpufreq_driver, &size, NULL, 0) != 0)
+    if (sysctlbyname("dev.cpufreq.0.freq_driver", d->cpufreq_driver, &size, NULL, 0) != 0)
         strlcpy(d->cpufreq_driver, "N/A", sizeof(d->cpufreq_driver));
     sanitize_str(d->cpufreq_driver);
     d->epp = -1;
@@ -1287,10 +1288,12 @@ static void ctl_cycle_freq(struct mon_data *d) {
      * otherwise pick the level it just applied. Re-read it first. */
     int live = 0;
     size_t lsz = sizeof(live);
-    if (sysctlbyname("dev.cpu.0.freq", &live, &lsz, NULL, 0) == 0 && live > 0)
-        d->cpu_freq_ghz = live / 1000.0;
-    if (d->cpu_freq_ghz <= 0.0) { ctl_say("Freq: current frequency unavailable"); return; }
-    int cur = (int)(d->cpu_freq_ghz * 1000.0 + 0.5), best = 0;
+    if (sysctlbyname("dev.cpu.0.freq", &live, &lsz, NULL, 0) != 0 || lsz != sizeof(live) || live <= 0) {
+        ctl_say("Freq: current frequency unavailable");   /* never step from a stale reading */
+        return;
+    }
+    d->cpu_freq_ghz = live / 1000.0;
+    int cur = live, best = 0;
     for (int i = 1; i < n; i++)
         if (abs(lv[i] - cur) < abs(lv[best] - cur)) best = i;
     int next = lv[(best + 1) % n];
@@ -1441,9 +1444,9 @@ static int find_drm_unit(int pci_unit) {
  * Intel i915 frequency/throttle telemetry from the legacy per-card sysfs
  * attributes (i915 gt/intel_gt_sysfs_pm.c): gt_cur_freq_mhz (requested),
  * gt_act_freq_mhz (actual), gt_RP0_freq_mhz (hardware maximum) and
- * gt/gt0/throttle_reason_status. The DRM minor number (cardN) normally
- * equals the drmn unit; if cardN does not answer, the first card that does
- * is used. Unavailable values stay 0 / -1.
+ * gt/gt0/throttle_reason_status. The DRM minor number (cardN) is taken to
+ * equal the drmn unit; if cardN does not answer, the values stay unknown
+ * (0 / -1) rather than borrowing another card's.
  */
 static void read_intel_gpu(struct gpu_data *g, int drm_unit) {
     char name[96];
@@ -2514,11 +2517,11 @@ int run_check(FILE *o) {
     else chk(o, "INFO", "no ACPI thermal zone: the thermal state row shows the CPU sensor only", NULL);
 
     sz = sizeof(b); memset(b, 0, sizeof(b));
-    int have_drv = sysctlbyname("dev.cpu.0.freq_driver", b, &sz, NULL, 0) == 0;
+    int have_drv = sysctlbyname("dev.cpufreq.0.freq_driver", b, &sz, NULL, 0) == 0;
     int hwp = have_drv && (strncmp(b, "hwpstate_intel", 14) == 0 || strncmp(b, "hwpstate_amd", 12) == 0);
     if (have_drv) { snprintf(w, sizeof(w), "cpufreq driver: %s", b); chk(o, " OK ", w, NULL); }
     else chk(o, "WARN", "no cpufreq driver (virtual machine or unsupported CPU): frequency control unavailable",
-            "check 'sysctl dev.cpu.0' and the machdep.hwpstate_* tunables in loader.conf(5)");
+            "check 'sysctl dev.cpufreq' and the machdep.hwpstate_* tunables in loader.conf(5)");
 
     sz = sizeof(w); memset(w, 0, sizeof(w));
     if (sysctlbyname("dev.cpu.0.freq_levels", w, &sz, NULL, 0) == 0 && strcmp(w, "0") != 0 && w[0] != '\0')

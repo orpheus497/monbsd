@@ -34,6 +34,13 @@ bench: ${BENCH}
 .c:
 	${CC} ${CFLAGS} $< -o $@
 
+# Most tests #include a whole source file, so they must rebuild when it
+# changes or 'make check' runs a stale binary. Prerequisites only: the
+# suffix rule above still supplies the recipe (and stays the one used).
+tests/test_battery_logic tests/test_ctl_client tests/test_pci tests/test_pcie_logic \
+tests/test_telemetry_logic tests/test_ui_logic: ${SRC}
+tests/test_ctl_logic tests/test_ctl_powerd: ${CTL_SRC}
+
 check: tests
 	@pass=0; skip=0; fail=0; \
 	for t in ${TESTS}; do \

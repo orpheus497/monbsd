@@ -139,6 +139,20 @@ int main(void) {
     CHECK(read_lkpi_long("x.y") == 12, "strtol prefix accepted");
     CHECK(read_lkpi_long("x.z") == -1 && read_lkpi_long("x.n") == -1 && read_lkpi_long("x.none") == -1, "garbage/negative/missing -> -1");
 
+    /* --- cpufreq driver and EPP: freq_driver is on the cpufreq device --- */
+    reset();
+    set_s("dev.cpufreq.0.freq_driver", "hwpstate_intel0");
+    set_i("dev.hwpstate_intel.0.epp", 50);
+    memset(&d, 0, sizeof(d));
+    read_cpufreq_policy(&d);
+    CHECK(strcmp(d.cpufreq_driver, "hwpstate_intel0") == 0 && d.epp == 50, "driver and EPP from dev.cpufreq.0.freq_driver");
+    reset();
+    set_s("dev.cpu.0.freq_driver", "hwpstate_intel0");
+    set_i("dev.hwpstate_intel.0.epp", 50);
+    memset(&d, 0, sizeof(d));
+    read_cpufreq_policy(&d);
+    CHECK(strcmp(d.cpufreq_driver, "N/A") == 0 && d.epp == -1, "dev.cpu.0.freq_driver is not a source");
+
     /* --- power daemon names: powerdxx ships as powerd++ (+ a powerdxx symlink) --- */
     CHECK(power_daemon_kind("powerd") == 1, "powerd");
     CHECK(power_daemon_kind("powerd++") == 2, "powerd++ (real binary name)");

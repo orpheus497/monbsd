@@ -5,6 +5,14 @@ All notable changes to `monbsd` will be documented in this file.
 ## [Unreleased]
 
 ### Fixed (verified against the kernel source)
+- cpufreq driver: `kern_cpu.c` (`cpufreq_add_freq_driver_sysctl`) registers `freq_driver` on the cpufreq device,
+  i.e. `dev.cpufreq.0.freq_driver`, not on `dev.cpu.0` like `freq`/`freq_levels` (same on releng/14.3, releng/15.0
+  and main). monbsd read `dev.cpu.0.freq_driver`, so the cpufreq row showed N/A, EPP was never read and the helper's
+  `epp` verb always answered "unavailable". Both now read `dev.cpufreq.0.freq_driver`.
+- `f` key: a failed live read of `dev.cpu.0.freq` now reports the frequency as unavailable instead of stepping from
+  the cached reading; `tests/test_ctl_client.c` fakes that node, so it no longer depends on the host.
+- `make check`: tests that `#include` `src/monbsd.c` or `src/monbsd-ctl.c` now rebuild when that file changes,
+  instead of running a stale binary.
 - EPP scale: `hwpstate_intel` takes percentages 0-100 on releng/14.0-14.3, stable/14, releng/15.0 and stable/15 and
   raw 0-255 only on main (verified in `hwpstate_intel.c`); the node description states which. monbsd and the helper
   read it (`sysctl.oiddescr`), offer 0/25/50/100 or 0/64/128/255 accordingly, and the helper refuses a value above

@@ -154,7 +154,10 @@ static int epp_range_max(const char *node) {
  * Energy/performance preference on every CPU. The node is per CPU
  * (dev.hwpstate_intel.N.epp / dev.hwpstate_amd.N.epp, N = CPU unit): both
  * drivers keep a request register per CPU, so each must be written. The
- * owning driver is taken from dev.cpu.0.freq_driver, never from the caller.
+ * owning driver is taken from dev.cpufreq.0.freq_driver, never from the caller.
+ * kern_cpu.c (cpufreq_add_freq_driver_sysctl) hangs freq_driver off the
+ * cpufreq device itself, not off its cpu parent as it does freq/freq_levels,
+ * so dev.cpu.0.freq_driver does not exist on any release.
  * hwpstate_amd publishes "epp" only when CPPC is in use (hwpstate_amd.c,
  * HWPFL_USE_CPPC); without it the first lookup fails with ENOENT and the
  * result is EX_UNAVAILABLE.
@@ -167,7 +170,7 @@ static int do_epp(long value, int *nwritten) {
 
     *nwritten = 0;
     memset(drv, 0, sizeof(drv));
-    if (sysctlbyname("dev.cpu.0.freq_driver", drv, &sz, NULL, 0) != 0)
+    if (sysctlbyname("dev.cpufreq.0.freq_driver", drv, &sz, NULL, 0) != 0)
         return EX_UNAVAILABLE;
     drv[sizeof(drv) - 1] = '\0';
     if (strncmp(drv, "hwpstate_intel", 14) == 0) base = "dev.hwpstate_intel";

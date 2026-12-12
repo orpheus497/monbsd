@@ -81,7 +81,7 @@ monbsd (unprivileged, UI)  --fork/execv-->  /usr/local/libexec/monbsd-ctl (setui
 - Verbs (closed set; unknown verb → exit 64):
   | verb | arg | action |
   |---|---|---|
-  | `epp` | `0..255` syntactically, refused if above the scale in the node's description (UI offers 0, 1/4, 1/2, full of that scale) | write `dev.hwpstate_{intel,amd}.N.epp` for N in `[0, hw.ncpu)`; driver chosen by reading `dev.cpu.0.freq_driver` (no caller-supplied names) |
+  | `epp` | `0..255` syntactically, refused if above the scale in the node's description (UI offers 0, 1/4, 1/2, full of that scale) | write `dev.hwpstate_{intel,amd}.N.epp` for N in `[0, hw.ncpu)`; driver chosen by reading `dev.cpufreq.0.freq_driver` (no caller-supplied names) |
   | `cx` | `C1`..`C8`/`Cmax` (regex `^C([1-8]|max)$`) | write `hw.acpi.cpu.cx_lowest` |
   | `freq` | MHz, must equal an entry of `dev.cpu.0.freq_levels` | **Built (phase 3).** Refused (78) if any `powerd`/`powerd++`/`powerdxx` process exists or the process table is unreadable (75); 69 when levels are `0`/absent (INFO_ONLY drivers); value read back |
   | `powerd` | `max\|min\|adaptive\|hiadaptive` | **Built (phase 2).** Find the daemon (exact `ki_comm`, both uids 0, `kern.proc.pathname` in a fixed 3-path list, no controlling tty, exactly one), SIGTERM, wait ≤4 s, `execv` the same path with its own argv (`kern.proc.args`) + `-a M -b M`; on failure restart the original argv. See §7.8–7.10 |

@@ -127,7 +127,7 @@ Telemetry sources, in order of preference:
 .It CPU temperature Ta Va dev.cpu.N.temperature No (hottest core), MSR, ACPI zone
 .It Thermal state Ta Va hw.acpi.thermal.tzN._PSV/_HOT/_CRT No vs. hottest zone
 .It CPU frequency Ta Va dev.cpu.0.freq , No APERF/MPERF
-.It cpufreq driver Ta Va dev.cpu.0.freq_driver
+.It cpufreq driver Ta Va dev.cpufreq.0.freq_driver
 .It EPP Ta Va dev.hwpstate_intel.0.epp , dev.hwpstate_amd.0.epp
 .It AC line Ta Va hw.acpi.acline
 .It PCI / PCIe Ta Dv PCIOCGETCONF , PCIOCREAD No on Pa /dev/pci ; No then Xr pciconf 8
@@ -253,7 +253,7 @@ Write
 or
 .Va dev.hwpstate_amd.N.epp
 for every CPU N; the driver is taken from
-.Va dev.cpu.0.freq_driver .
+.Va dev.cpufreq.0.freq_driver .
 AMD publishes the node only when CPPC is in use.
 .It Nm monbsd-ctl Cm cx Ar C1-C8|Cmax
 Write
