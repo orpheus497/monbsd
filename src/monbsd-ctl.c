@@ -413,6 +413,9 @@ static int pd_start(const char *path, char *const argv[], pid_t old) {
         umask(022);                      /* rc's umask, not the helper's 077 */
         if (setgroups(0, NULL) != 0 || setgid(0) != 0 || setuid(0) != 0) _exit(126);
         if (chdir("/") != 0) _exit(126);
+        /* A foreground daemon (powerd -v) must not inherit the helper's
+         * controlling tty: pd_find() rejects any candidate that has one. */
+        if (setsid() == -1) _exit(126);
         execv(path, argv);
         _exit(127);
     }
@@ -473,13 +476,19 @@ static int do_powerd(const char *mode) {
     oargv[no++] = base;                              /* rollback: the original arguments */
     nargv[nn++] = base;                              /* new: the original, then the mode */
     for (int i = 1; i < n; i++) {
-        int mode_opt = tok[i][0] == '-' && (tok[i][1] == 'a' || tok[i][1] == 'b');
+        /* Options taking an operand (powerd.c getopt "a:b:i:m:M:Nn:p:P:r:s:v").
+         * The operand of an unrelated option (e.g. -P -battery.pid) is copied
+         * verbatim and never mistaken for a mode option. */
+        int c = tok[i][0] == '-' ? tok[i][1] : 0;
+        int mode_opt = c == 'a' || c == 'b';
+        int other_arg = c != 0 && strchr("imMnpPrs", c) != NULL;
         oargv[no++] = tok[i];                        /* rollback keeps everything */
-        if (mode_opt && tok[i][2] == '\0' && i + 1 < n) oargv[no++] = tok[i + 1];
+        if ((mode_opt || other_arg) && tok[i][2] == '\0' && i + 1 < n) oargv[no++] = tok[i + 1];
         /* The new list drops any earlier -a/-b (value separate or attached) so
          * repeated mode changes do not grow it past the token limit. */
         if (mode_opt) { if (tok[i][2] == '\0') i++; continue; }
         nargv[nn++] = tok[i];
+        if (other_arg && tok[i][2] == '\0' && i + 1 < n) nargv[nn++] = tok[++i];
     }
     oargv[no] = NULL;
     nargv[nn++] = (char *)"-a"; nargv[nn++] = (char *)mode;

@@ -40,6 +40,15 @@ int main(void) {
     n = feed_all("exfpqQ\003", c);  CHECK(n == 7 && c[0] == 'e' && c[5] == 'Q' && c[6] == 3, "plain commands pass");
     n = feed_all("EXFPaz ", c);     CHECK(n == 0, "uppercase (except Q) and other keys ignored");
 
+    /* a sequence split across frames (reads) stays swallowed; a stale one expires */
+    key_reset(); g_key_now_ms = 1000;
+    CHECK(key_feed(0x1b) == 0 && key_feed('O') == 0, "F2 first half");
+    key_expire(1500);                                        /* next frame, within the limit */
+    CHECK(key_feed('Q') == 0, "F2 second half in the next frame is not quit");
+    key_reset(); g_key_now_ms = 1000; key_feed(0x1b);
+    key_expire(1000 + KEY_SEQ_MS + 1);
+    CHECK(key_feed('e') == 'e', "an abandoned lone ESC expires and does not eat later commands");
+
     /* two-press confirmation */
     struct mon_data d; memset(&d, 0, sizeof(d));
     g_confirm_key = 0;

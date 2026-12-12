@@ -103,6 +103,14 @@ int main(void) {
     battery_update(&d);
     CHECK(strcmp(d.bat_source, "AC Power") == 0 && strcmp(d.bat_state, "Charging") == 0, "state node missing: life + acline=1 -> Charging");
 
+    /* a transient failure of an EXISTING state node keeps the last good state (even Critical) */
+    memset(&g_bat, 0, sizeof(g_bat)); d.acline = 1;
+    feed(&d, ACPI_BATT_STAT_CRITICAL, 4);
+    have_state = 0; state_errno = EIO; have_life = 1; life_val = 3;
+    battery_update(&d);
+    CHECK(strcmp(d.bat_state, "Critical") == 0 && strcmp(d.bat_source, "Battery") == 0, "state EIO + life ok: Critical is held, not inferred");
+    CHECK(d.bat_life == 3 && g_bat.misses == 1, "held state takes the fresh percentage and does not reset the hold counter");
+
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     puts("test_battery_logic: all checks passed");
     return 0;

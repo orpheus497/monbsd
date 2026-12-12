@@ -4,6 +4,19 @@ All notable changes to `monbsd` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed (review of f1574f8)
+
+- `monbsd-ctl`: the replacement powerd is started in its own session
+  (`setsid`), so a foreground `powerd -v` does not inherit the helper's
+  controlling tty and is no longer rejected by the tty check.
+- `monbsd-ctl`: the operand of an unrelated option (`-P -battery.pid`) is
+  copied verbatim and is not mistaken for a `-a`/`-b` mode option.
+- Battery: a transient failure of an existing `hw.acpi.battery.state` node
+  keeps the last good state (including Critical) for the hold period; the
+  life-only inference applies only when that node is absent.
+- Keyboard: an escape sequence split across frames stays swallowed; an
+  incomplete one is abandoned after 1 s.
+
 ### Fixed (verified against the kernel source)
 - cpufreq driver: `kern_cpu.c` (`cpufreq_add_freq_driver_sysctl`) registers `freq_driver` on the cpufreq device,
   i.e. `dev.cpufreq.0.freq_driver`, not on `dev.cpu.0` like `freq`/`freq_levels` (same on releng/14.3, releng/15.0

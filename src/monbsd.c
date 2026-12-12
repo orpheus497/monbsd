@@ -1313,14 +1313,25 @@ static void ctl_cycle_freq(struct mon_data *d) {
  */
 static int g_key_state = 0;      /* 0 normal, 1 after ESC, 2 inside CSI, 3 after ESC O */
 
+static long long g_key_since_ms;  /* when the pending sequence began */
+static long long g_key_now_ms;    /* clock sample for the batch being fed */
+
 static void key_reset(void) { g_key_state = 0; }
+
+/* The parser state persists across frames (a sequence may be split by a read
+ * boundary). A sequence still incomplete after KEY_SEQ_MS is abandoned, so a
+ * lone ESC cannot swallow later commands indefinitely. */
+#define KEY_SEQ_MS 1000
+static void key_expire(long long now_ms) {
+    if (g_key_state != 0 && now_ms - g_key_since_ms > KEY_SEQ_MS) g_key_state = 0;
+}
 
 /* Returns a command byte ('e','x','p','f','q','Q',3) or 0 for anything else. */
 static int key_feed(unsigned char c) {
     if (c == 3) { g_key_state = 0; return 3; }     /* Ctrl+C always quits, even mid-sequence */
     switch (g_key_state) {
     case 0:
-        if (c == 0x1b) { g_key_state = 1; return 0; }
+        if (c == 0x1b) { g_key_state = 1; g_key_since_ms = g_key_now_ms; return 0; }
         if (c == 3 || c == 'Q' || c == 'q' || c == 'e' || c == 'x' || c == 'p' || c == 'f') return c;
         return 0;
     case 1:
@@ -1528,11 +1539,12 @@ static void battery_absent(struct mon_data *d) {
 }
 
 static void battery_update(struct mon_data *d) {
-    int bits = 0, life = -1, have_state, have_life, nodes_absent;
+    int bits = 0, life = -1, have_state, have_life, nodes_absent, state_enoent;
     size_t sz = sizeof(bits);
 
     have_state = sysctlbyname("hw.acpi.battery.state", &bits, &sz, NULL, 0) == 0;
-    nodes_absent = !have_state && errno == ENOENT;
+    state_enoent = !have_state && errno == ENOENT;
+    nodes_absent = state_enoent;
     sz = sizeof(life);
     have_life = sysctlbyname("hw.acpi.battery.life", &life, &sz, NULL, 0) == 0;
     if (!have_life) { if (errno != ENOENT) nodes_absent = 0; life = -1; }
@@ -1554,9 +1566,11 @@ static void battery_update(struct mon_data *d) {
         return;
     }
 
-    if (!have_state && have_life && life >= 0) {
-        /* Fallback when only the percentage node answers: the AC line says
-         * whether it is charging or being drained. */
+    if (!have_state && have_life && life >= 0 && (state_enoent || !g_bat.have_good)) {
+        /* Fallback when the state node does not exist (or was never read):
+         * the AC line says whether it is charging or being drained. A
+         * transient failure of an existing node falls through to the hold
+         * below so the last good state (even Critical) is kept. */
         int ac = d->acline;
         g_bat.have_good = 1; g_bat.misses = 0; g_bat.life = life;
         g_bat.state_bits = ac == 1 ? (life >= 100 ? 0 : ACPI_BATT_STAT_CHARGING) : ACPI_BATT_STAT_DISCHARG;
@@ -1566,6 +1580,7 @@ static void battery_update(struct mon_data *d) {
 
     /* NOT_PRESENT sample or failed read: transient until proven otherwise. */
     if (g_bat.have_good && ++g_bat.misses <= BAT_HOLD_CALLS) {
+        if (have_life && life >= 0) g_bat.life = life;        /* fresher percentage, same state */
         battery_apply(d, g_bat.state_bits, g_bat.life);      /* keep the last good values */
         return;
     }
@@ -2750,7 +2765,8 @@ int main(int argc, char **argv) {
         unsigned char kb[64];
         ssize_t nr;
         int cmd = 0, again = 0, quit = 0;
-        key_reset();
+        g_key_now_ms = mono_ms();
+        key_expire(g_key_now_ms);
         for (int reads = 0; reads < 16 && !quit && (nr = read(STDIN_FILENO, kb, sizeof(kb))) > 0; reads++) {
             for (ssize_t i = 0; i < nr; i++) {
                 int k = key_feed(kb[i]);

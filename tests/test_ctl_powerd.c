@@ -237,6 +237,13 @@ int main(void) {
     CHECK(has_line(0, "/usr/sbin/powerd|powerd -n adaptive -p 100 -a max -b max|cwd=/|um=022|ign=0"),
           "old -a/-b dropped, so six changes cannot exceed the token limit");
 
+    /* ---- an operand that looks like -a/-b belongs to its option ---- */
+    reset(); seen_execs = 0;
+    add(321, "powerd", 0, (uint64_t)NODEV, "/usr/sbin/powerd", ARGS("powerd\0-P\0-battery.pid\0-p\0" "100\0-a\0min"));
+    CHECK(do_powerd("max") == EX_OK, "restart with -P whose operand starts with -b");
+    CHECK(has_line(0, "/usr/sbin/powerd|powerd -P -battery.pid -p 100 -a max -b max|cwd=/|um=022|ign=0"),
+          "-battery.pid stays the operand of -P; only the real -a is replaced");
+
     /* ---- an impostor beside the real daemon does not make it "several" ---- */
     reset(); seen_execs = 0; GOOD;
     add(777, "powerd", 0, (uint64_t)NODEV, "/tmp/powerd", ARGS("powerd"));
